@@ -39,7 +39,7 @@
 
 ### B3. 池化（§10.3）
 
-- [ ] 连发 10 封自动切换账号（需 scheduler/pool）
+- [ ] 连发 10 封自动切换账号（worker 轮转已实现；未做 10 封实测）
 - [ ] `554` 账号进冷却，24h 内不再被选中（逻辑已实现，未触发真实 554）
 - [x] `invalid_grant` 账号标记 `dead`（#1 实测 `AADSTS70000` 后置 `dead`）
 - [x] 每日 0 点 `sent_today` 归零（`reset_daily` 单测，按本地日期）
@@ -57,17 +57,17 @@
 |---|---|---|---|
 | 1 | SQLite schema + 迁移 | 建表成功，`CHECK` 生效 | [x] |
 | 2 | 发件账号导入 + 探活 | 50 个号全部 `verify` 通过 | 导入 50/50；探活 49/50（#1 被微软标记 abuse，已置 `dead`） |
-| 3 | 收件人导入 + 去重 | 重复地址只留一个 | [ ] |
-| 4 | 模板 CRUD + 复制 | 复制出 `X 副本`、`X 副本 2` | [ ] |
-| 5 | 模板预览（iframe sandbox） | 带 `<script>` 的内容不执行 | [ ] |
-| 6 | 发送前检查 | 主题含「测试」弹警告 | 🟡 响应内返回 warnings；尚未发送前拦截 |
-| 7 | 容量预估接口 | 120 收件人 / 2 账号 / 4 封 → 15 天 | [ ] |
-| 8 | 队列生成 | 每个 job 只有 1 个收件人 | [ ] |
-| 9 | 发送循环 | 按配额轮转，`To` 只有一个地址 | 🟡 单封 `test-send` 已通；无队列轮转 |
-| 10 | 限流处理 | 触发 `554` 的账号 24h 不再被选 | 🟡 状态/冷却已实现，选号待建 |
-| 11 | 断点续跑 | 杀掉进程重启，不重复发 | [ ] |
-| 12 | 实时进度（SSE） | 界面数字实时跳 | [ ] |
-| 13 | HTML 模式 | 同时带 `text/plain` 降级 | [x] 后端 `multipart/alternative` + 单测；模板页未接 |
+| 3 | 收件人导入 + 去重 | 重复地址只留一个 | [x] 文件内 + 数据库 UNIQUE；已导入 1 个 |
+| 4 | 模板 CRUD + 复制 | 复制出 `X 副本`、`X 副本 2` | 🟡 接口/UI 已实现，副本命名未单测 |
+| 5 | 模板预览（iframe sandbox） | 带 `<script>` 的内容不执行 | [x] `sandbox=""` + `srcDoc` |
+| 6 | 发送前检查 | 主题含「测试」弹警告 | 🟡 响应内 warnings；尚未发送前拦截 |
+| 7 | 容量预估接口 | 120 收件人 / 2 账号 / 4 封 → 15 天 | [x] `campaigns::estimate` 单测 |
+| 8 | 队列生成 | 每个 job 只有 1 个收件人 | [x] `build_jobs` 单测 + 真实任务 1/1 |
+| 9 | 发送循环 | 按配额轮转，`To` 只有一个地址 | [x] 真实任务 start → sent → done |
+| 10 | 限流处理 | 触发 `554` 的账号 24h 不再被选 | 🟡 状态/冷却/选号已实现，未触发真实 554 |
+| 11 | 断点续跑 | 杀掉进程重启，不重复发 | 🟡 启动时 `sending → queued`；已知可能重发（Q5） |
+| 12 | 实时进度（SSE） | 界面数字实时跳 | [x] `/stats/stream` + 进度弹窗 |
+| 13 | HTML 模式 | 同时带 `text/plain` 降级 | [x] `html_to_text` + 单测；模板页可选 HTML |
 | 14 | 退信识别 | 主题含 `Undeliverable` 自动标 `bounced` | [ ] |
 
 ## D. 业务不变量测试（对应 §15 R1–R11）
@@ -77,30 +77,34 @@
 | R1 一封一个收件人 | 生成队列后断言 `to_email` 无逗号；SQLite `CHECK` 直插多地址应失败 | [x] 单测覆盖 |
 | R2 CC/BCC 为空 | 解析发出的 MIME，断言无这两个头 | [x] 单测覆盖 |
 | R3 From == 登录账号 | 用 `+alias` 发信应 550；正常发信 `From` 地址等于账号 | [x] 代码拒绝 `+` 别名；单测覆盖 |
-| R4 日配额 | 超过 `day_quota` 后不再被选中 | 🟡 `test-send` 已拦截超配额；选号待建 |
-| R5 任务配额 | `per_sender_cap` 生效，且与 R4 取 `min` | [ ] |
-| R6 同账号间隔 | 两次发送间隔 ≥ `gap_seconds` | [ ] |
-| R7 554 冷却 24h | 模拟 `554`，断言 `last_throttled_at` 与跳过逻辑 | 🟡 落库与 24h 恢复已实现，选号待建 |
+| R4 日配额 | 超过 `day_quota` 后不再被选中 | [x] 调度选号与 `test-send` 双重拦截 |
+| R5 任务配额 | `per_sender_cap` 生效，且与 R4 取 `min` | [x] `choose_sender` 按任务已发数过滤 |
+| R6 同账号间隔 | 两次发送间隔 ≥ `gap_seconds` | [x] 选号检查 `last_sent_at` + worker 睡眠；未做双封计时 |
+| R7 554 冷却 24h | 模拟 `554`，断言 `last_throttled_at` 与跳过逻辑 | 🟡 落库/选号/24h 恢复已实现，未触发真实 554 |
 | R8 invalid_grant 移除 | 模拟错误，断言 `dead` 且不再被选中 | [x] 实测 #1 → `dead`；发送前拦截 |
-| R9 N 天去重 | 刚发过的收件人不进入新队列 | [ ] |
+| R9 N 天去重 | 刚发过的收件人不进入新队列 | [x] `eligible_recipients` 过滤 30 天 + 在队 job |
 | R10 refresh_token 回写 | 模拟轮换，断言数据库已更新 | [x] 单测覆盖 |
 | R11 跨日重置 | 伪造日期，断言 `sent_today = 0` | [x] `reset_daily` 单测 |
 
-## E. 代码骨架验收（v0.2）
+## E. 代码骨架验收（v0.3）
 
 | 检查 | 命令 | 状态 |
 |---|---|---|
 | 前端类型检查 + 构建 | `cd ui && npm run build` | [x] 通过 |
-| Rust 单元测试 | `cd src-tauri && cargo test` | [x] 16 passed |
-| 无头 API | `MAILER_NO_WINDOW=1 cargo run` 后 `curl /api/mailer/health` | [x] 通过（端口 17396） |
+| Rust 单元测试 | `cd src-tauri && cargo test` | [x] 25 passed |
+| 无头 API | `MAILER_NO_WINDOW=1 cargo run` 后 `curl /api/mailer/health` | [x] 通过（端口 17395） |
 | 导入 50 个账号 | 前端「导入账号」或 POST `/senders/import` | [x] 新增 50、重复导入 50 条全部跳过 |
 | 单个账号换票 | POST `/senders/{id}/verify` | [x] 49/50 通过；#1 AADSTS70000 |
 | 账号编辑 | PATCH `/senders/2` | [x] 显示名「邮件助理」、配额 4、启用 |
 | SMTP 单封发信 | POST `/senders/2/test-send` | [x] 2 封 250，返回 Message-ID；`cold → warming` |
+| 收件人导入 | POST `/recipients/import` | [x] 新增 1、无效 0 |
+| 模板创建 | POST `/templates` | [x] 变量 `name,sender_name,date`，中文 UTF-8 正确 |
+| 容量预估 | POST `/campaigns/estimate` | [x] 单账号剩余 2 封，预计 1 天 |
+| 群发闭环 | 创建 → start → 自动投递 | [x] 1/1 sent，任务 `done`，Message-ID 落库 |
+| SSE 进度 | `GET /campaigns/{id}/stats/stream` | [x] 进度弹窗实时显示统计 |
+| 五个页面 | 浏览器实测 | [x] 账号/收件人/模板/群发/日志均可导航 |
 | Tauri 窗口 | `cargo run` | [x] 1280×820，shadcn 界面渲染正常 |
 | 生产构建 | `npm run desktop:build -- --no-bundle` | [x] 嵌入 `ui/dist`，`custom-protocol` 生效 |
-| 生产运行 + CORS | 启动 release 后页面 fetch `/health` | [x] `tauri.localhost` → 127.0.0.1:17321 成功 |
-| 发信弹窗 | 浏览器实测 | [x] 编辑、测试发信对话框渲染与预填正常 |
 
 ## F. 验收记录
 
@@ -116,4 +120,8 @@
 | 2026-12-05 | SMTP 实测 | 250 ×2 | id=2 发给自己；Message-ID `<f7e2ce42-…@hotmail.com>`；`sent_today=2`、`warming` |
 | 2026-12-05 | 中文编码 | 通过 | 单元测试断言 `=?utf-8?`；第二次真实发送使用 UTF-8 JSON（显示名「邮件助理」+ 中文主题） |
 | 2026-12-05 | 编辑/发信弹窗 | 通过 | 浏览器实测预填：收件人=账号自己、显示名、主题、正文 |
+| 2026-12-05 | `cargo test`（v0.3） | 25 passed | 解析/模板/收件人/容量/队列/配额/跨日等 |
+| 2026-12-05 | 群发闭环 | 通过 | 1 收件人、1 账号、模板「十二月更新」；23:12:16 start → 23:12:27 done，job sent，Message-ID `<5e71d2fb-…@hotmail.com>` |
+| 2026-12-05 | 账号状态 | 通过 | id=2 `sent_today=3`、`total_sent=3`、`warming`；收件人 `state=sent`、`send_count=1` |
+| 2026-12-05 | 五页 UI | 通过 | 账号/收件人/模板/群发/日志导航与数据渲染正常；SSE 进度弹窗显示 1/1 |
 

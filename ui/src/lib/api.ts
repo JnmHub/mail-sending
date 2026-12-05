@@ -4,6 +4,9 @@ const BASE =
   (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/$/, "") ??
   (import.meta.env.DEV ? "/api/mailer" : DEFAULT_PROD_BASE)
 
+export const API_BASE = BASE
+export const apiUrl = (path: string) => `${BASE}${path}`
+
 export type SenderState =
   | "cold"
   | "warming"
@@ -85,6 +88,137 @@ export interface TestSendResult {
   detail?: string
 }
 
+export interface Recipient {
+  id: number
+  email: string
+  name: string
+  tags: string
+  state: string
+  last_sent_at: number
+  send_count: number
+  last_error: string
+  created_at: number
+}
+
+export interface RecipientList {
+  items: Recipient[]
+  total: number
+  page: number
+  page_size: number
+  counts: { state: string; count: number }[]
+}
+
+export interface ImportResultBase {
+  total: number
+  added: number
+  skipped?: number
+  invalid: number
+  issues: ImportIssue[]
+}
+
+export interface Template {
+  id: number
+  name: string
+  display_name: string
+  format: "text" | "html" | string
+  subject: string
+  body: string
+  variables: string
+  copied_from: number
+  created_at: number
+  updated_at: number
+}
+
+export interface TemplateInput {
+  name: string
+  display_name: string
+  format: "text" | "html"
+  subject: string
+  body: string
+}
+
+export interface TemplatePreview {
+  subject: string
+  body: string
+  text: string
+  format: string
+  display_name: string
+  recipient: { email: string; name: string }
+}
+
+export interface Campaign {
+  id: number
+  name: string
+  template_id: number
+  sender_ids: number[]
+  per_sender_cap: number
+  gap_seconds: number
+  batch_size: number
+  batch_interval: number
+  status: string
+  total: number
+  sent: number
+  failed: number
+  created_at: number
+  started_at: number
+  finished_at: number
+}
+
+export interface SenderCapacity {
+  email: string
+  quota: number
+  used: number
+  left: number
+}
+
+export interface Estimate {
+  capacity_today: number
+  days_needed: number
+  per_sender: SenderCapacity[]
+  warnings: string[]
+}
+
+export interface CampaignStats {
+  id: number
+  name: string
+  status: string
+  total: number
+  sent: number
+  failed: number
+  queued: number
+  sending: number
+  aborted: number
+  remaining: number
+  started_at: number
+  finished_at: number
+}
+
+export interface Job {
+  id: number
+  campaign_id: number
+  recipient_id: number
+  sender_id: number
+  sender_email: string
+  to_email: string
+  subject: string
+  status: string
+  attempts: number
+  message_id: string
+  error: string
+  scheduled_at: number
+  sent_at: number
+}
+
+export interface CampaignInput {
+  name: string
+  template_id: number
+  sender_ids: number[]
+  per_sender_cap: number
+  gap_seconds: number
+  batch_size: number
+  batch_interval: number
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${BASE}${path}`, {
     ...init,
@@ -128,4 +262,73 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input),
     }),
+  recipients: (params: { state?: string; q?: string; page?: number; page_size?: number }) => {
+    const search = new URLSearchParams()
+    if (params.state) search.set("state", params.state)
+    if (params.q) search.set("q", params.q)
+    if (params.page) search.set("page", String(params.page))
+    if (params.page_size) search.set("page_size", String(params.page_size))
+    const suffix = search.toString()
+    return request<RecipientList>(`/recipients${suffix ? `?${suffix}` : ""}`)
+  },
+  importRecipients: (text: string, tags: string) =>
+    request<ImportResultBase>("/recipients/import", {
+      method: "POST",
+      body: JSON.stringify({ text, tags }),
+    }),
+  deleteRecipient: (id: number) =>
+    request<{ ok: boolean }>(`/recipients/${id}`, { method: "DELETE" }),
+  unsubscribe: (text: string) =>
+    request<{ total: number; added: number; invalid: number }>(
+      "/recipients/import-to-unsubscribe",
+      { method: "POST", body: JSON.stringify({ text }) },
+    ),
+  templates: () => request<Template[]>("/templates"),
+  createTemplate: (input: TemplateInput) =>
+    request<Template>("/templates", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  updateTemplate: (id: number, input: TemplateInput) =>
+    request<Template>(`/templates/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }),
+  duplicateTemplate: (id: number) =>
+    request<Template>(`/templates/${id}/duplicate`, { method: "POST" }),
+  deleteTemplate: (id: number) =>
+    request<{ ok: boolean }>(`/templates/${id}`, { method: "DELETE" }),
+  previewTemplate: (id: number, recipientId?: number) =>
+    request<TemplatePreview>(`/templates/${id}/preview`, {
+      method: "POST",
+      body: JSON.stringify({ recipient_id: recipientId }),
+    }),
+  campaigns: () => request<Campaign[]>("/campaigns"),
+  createCampaign: (input: CampaignInput) =>
+    request<{ campaign: Campaign; estimate: Estimate }>("/campaigns", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  estimateCampaign: (senderIds: number[], perSenderCap: number) =>
+    request<{ estimate: Estimate; recipient_count: number }>("/campaigns/estimate", {
+      method: "POST",
+      body: JSON.stringify({
+        sender_ids: senderIds,
+        per_sender_cap: perSenderCap,
+      }),
+    }),
+  startCampaign: (id: number) =>
+    request<Campaign>(`/campaigns/${id}/start`, { method: "POST" }),
+  pauseCampaign: (id: number) =>
+    request<{ ok: boolean }>(`/campaigns/${id}/pause`, { method: "POST" }),
+  resumeCampaign: (id: number) =>
+    request<{ ok: boolean }>(`/campaigns/${id}/resume`, { method: "POST" }),
+  abortCampaign: (id: number) =>
+    request<{ ok: boolean; aborted: number }>(`/campaigns/${id}/abort`, {
+      method: "POST",
+    }),
+  campaignJobs: (id: number, limit = 100) =>
+    request<Job[]>(`/campaigns/${id}/jobs?limit=${limit}`),
+  campaignStats: (id: number) =>
+    request<CampaignStats>(`/campaigns/${id}/stats`),
 }

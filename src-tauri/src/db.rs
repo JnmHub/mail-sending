@@ -37,6 +37,177 @@ pub struct ImportStats {
     pub skipped: usize,
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct ImportRecipientStats {
+    pub total: usize,
+    pub added: usize,
+    pub skipped: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecipientDto {
+    pub id: i64,
+    pub email: String,
+    pub name: String,
+    pub tags: String,
+    pub state: String,
+    pub last_sent_at: f64,
+    pub send_count: i64,
+    pub last_error: String,
+    pub created_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TemplateDto {
+    pub id: i64,
+    pub name: String,
+    pub display_name: String,
+    pub format: String,
+    pub subject: String,
+    pub body: String,
+    pub variables: String,
+    pub copied_from: i64,
+    pub created_at: f64,
+    pub updated_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CampaignDto {
+    pub id: i64,
+    pub name: String,
+    pub template_id: i64,
+    pub sender_ids: Vec<i64>,
+    pub per_sender_cap: i64,
+    pub gap_seconds: f64,
+    pub batch_size: i64,
+    pub batch_interval: f64,
+    pub status: String,
+    pub total: i64,
+    pub sent: i64,
+    pub failed: i64,
+    pub created_at: f64,
+    pub started_at: f64,
+    pub finished_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct CampaignStats {
+    pub id: i64,
+    pub name: String,
+    pub status: String,
+    pub total: i64,
+    pub sent: i64,
+    pub failed: i64,
+    pub queued: i64,
+    pub sending: i64,
+    pub aborted: i64,
+    pub remaining: i64,
+    pub started_at: f64,
+    pub finished_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JobDto {
+    pub id: i64,
+    pub campaign_id: i64,
+    pub sender_id: i64,
+    pub sender_email: String,
+    pub to_email: String,
+    pub subject: String,
+    #[serde(skip)]
+    pub body: String,
+    pub from_name: String,
+    pub format: String,
+    pub status: String,
+    pub attempts: i64,
+    pub message_id: String,
+    pub error: String,
+    pub scheduled_at: f64,
+    pub sent_at: f64,
+    pub recipient_id: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewJob {
+    pub campaign_id: i64,
+    pub recipient_id: i64,
+    pub sender_id: i64,
+    pub from_name: String,
+    pub to_email: String,
+    pub subject: String,
+    pub body: String,
+    pub format: String,
+    pub scheduled_at: f64,
+}
+
+fn merge_tags(global: &str, local: &str) -> String {
+    let mut tags: Vec<String> = Vec::new();
+    for item in global.split(',').chain(local.split(',')) {
+        let tag = item.trim();
+        if !tag.is_empty() && !tags.iter().any(|existing| existing == tag) {
+            tags.push(tag.to_string());
+        }
+    }
+    tags.join(",")
+}
+
+fn template_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TemplateDto> {
+    Ok(TemplateDto {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        display_name: row.get(2)?,
+        format: row.get(3)?,
+        subject: row.get(4)?,
+        body: row.get(5)?,
+        variables: row.get(6)?,
+        copied_from: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
+}
+
+fn campaign_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CampaignDto> {
+    let ids: String = row.get(3)?;
+    Ok(CampaignDto {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        template_id: row.get(2)?,
+        sender_ids: serde_json::from_str(&ids).unwrap_or_default(),
+        per_sender_cap: row.get(4)?,
+        gap_seconds: row.get(5)?,
+        batch_size: row.get(6)?,
+        batch_interval: row.get(7)?,
+        status: row.get(8)?,
+        total: row.get(9)?,
+        sent: row.get(10)?,
+        failed: row.get(11)?,
+        created_at: row.get(12)?,
+        started_at: row.get(13)?,
+        finished_at: row.get(14)?,
+    })
+}
+
+fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobDto> {
+    Ok(JobDto {
+        id: row.get(0)?,
+        campaign_id: row.get(1)?,
+        sender_id: row.get(2)?,
+        sender_email: row.get(3)?,
+        to_email: row.get(4)?,
+        subject: row.get(5)?,
+        body: row.get(6)?,
+        from_name: row.get(7)?,
+        format: row.get(8)?,
+        status: row.get(9)?,
+        attempts: row.get(10)?,
+        message_id: row.get(11)?,
+        error: row.get(12)?,
+        scheduled_at: row.get(13)?,
+        sent_at: row.get(14)?,
+        recipient_id: row.get(15)?,
+    })
+}
+
 pub struct Db {
     path: PathBuf,
 }
@@ -70,8 +241,15 @@ impl Db {
         if version < 2 {
             conn.execute_batch(include_str!("../migrations/002_meta.sql"))?;
             conn.execute_batch("PRAGMA user_version = 2;")?;
+            version = 2;
+        }
+        if version < 3 {
+            conn.execute_batch(include_str!("../migrations/003_jobs_from_name.sql"))?;
+            conn.execute_batch("PRAGMA user_version = 3;")?;
         }
         drop(conn);
+        // 上次进程中断时 status=sending 的 job 结果未知，按 §17.4 退回队列（Q5）。
+        self.recover_sending_jobs()?;
         self.maintenance()?;
         Ok(())
     }
@@ -392,6 +570,7 @@ impl Db {
 
     pub fn insert_event(
         &self,
+        job_id: Option<i64>,
         sender_id: Option<i64>,
         level: &str,
         action: &str,
@@ -400,10 +579,606 @@ impl Db {
         let conn = self.open()?;
         conn.execute(
             "INSERT INTO events (job_id, sender_id, at, level, action, detail)
-             VALUES (NULL, ?1, ?2, ?3, ?4, ?5)",
-            params![sender_id, now(), level, action, detail],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![job_id, sender_id, now(), level, action, detail],
         )?;
         Ok(())
+    }
+
+    pub fn import_recipients(
+        &self,
+        rows: &[crate::recipients::RecipientInput],
+        tags: &str,
+    ) -> anyhow::Result<ImportRecipientStats> {
+        let mut conn = self.open()?;
+        let tx = conn.transaction()?;
+        let mut stats = ImportRecipientStats {
+            total: rows.len(),
+            ..Default::default()
+        };
+        let ts = now();
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO recipients (email, name, tags, state, created_at)
+                 VALUES (?1, ?2, ?3, 'pending', ?4)",
+            )?;
+            for row in rows {
+                let merged = merge_tags(tags, &row.tags);
+                let changed = stmt.execute(params![row.email, row.name, merged, ts])?;
+                if changed > 0 {
+                    stats.added += 1;
+                } else {
+                    stats.skipped += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(stats)
+    }
+
+    pub fn list_recipients(
+        &self,
+        state: &str,
+        query: &str,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<(Vec<RecipientDto>, i64)> {
+        let conn = self.open()?;
+        let total: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM recipients
+             WHERE (?1 = '' OR state = ?1)
+               AND (?2 = '' OR email LIKE '%' || ?2 || '%' OR name LIKE '%' || ?2 || '%')",
+            params![state, query],
+            |row| row.get(0),
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT id, email, name, tags, state, last_sent_at, send_count, last_error, created_at
+             FROM recipients
+             WHERE (?1 = '' OR state = ?1)
+               AND (?2 = '' OR email LIKE '%' || ?2 || '%' OR name LIKE '%' || ?2 || '%')
+             ORDER BY id DESC LIMIT ?3 OFFSET ?4",
+        )?;
+        let rows = stmt.query_map(params![state, query, limit, offset], |row| {
+            Ok(RecipientDto {
+                id: row.get(0)?,
+                email: row.get(1)?,
+                name: row.get(2)?,
+                tags: row.get(3)?,
+                state: row.get(4)?,
+                last_sent_at: row.get(5)?,
+                send_count: row.get(6)?,
+                last_error: row.get(7)?,
+                created_at: row.get(8)?,
+            })
+        })?;
+        Ok((rows.collect::<Result<Vec<_>, _>>()?, total))
+    }
+
+    pub fn recipient(&self, id: i64) -> anyhow::Result<Option<RecipientDto>> {
+        let conn = self.open()?;
+        let row = conn
+            .query_row(
+                "SELECT id, email, name, tags, state, last_sent_at, send_count, last_error, created_at
+                 FROM recipients WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(RecipientDto {
+                        id: row.get(0)?,
+                        email: row.get(1)?,
+                        name: row.get(2)?,
+                        tags: row.get(3)?,
+                        state: row.get(4)?,
+                        last_sent_at: row.get(5)?,
+                        send_count: row.get(6)?,
+                        last_error: row.get(7)?,
+                        created_at: row.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn recipient_counts(&self) -> anyhow::Result<Vec<(String, i64)>> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare(
+            "SELECT state, COUNT(*) FROM recipients GROUP BY state ORDER BY state",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn delete_recipient(&self, id: i64) -> anyhow::Result<bool> {
+        let conn = self.open()?;
+        let changed = conn.execute("DELETE FROM recipients WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn unsubscribe_email(&self, email: &str) -> anyhow::Result<bool> {
+        let conn = self.open()?;
+        let changed = conn.execute(
+            "INSERT INTO recipients (email, state, created_at) VALUES (?1, 'unsubscribed', ?2)
+             ON CONFLICT(email) DO UPDATE SET state = 'unsubscribed'",
+            params![email, now()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_templates(&self) -> anyhow::Result<Vec<TemplateDto>> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, display_name, format, subject, body, variables, copied_from, created_at, updated_at
+             FROM templates ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map([], template_from_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn template(&self, id: i64) -> anyhow::Result<Option<TemplateDto>> {
+        let conn = self.open()?;
+        let row = conn
+            .query_row(
+                "SELECT id, name, display_name, format, subject, body, variables, copied_from, created_at, updated_at
+                 FROM templates WHERE id = ?1",
+                [id],
+                template_from_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn create_template(
+        &self,
+        name: &str,
+        display_name: &str,
+        format: &str,
+        subject: &str,
+        body: &str,
+        variables: &str,
+    ) -> anyhow::Result<i64> {
+        let conn = self.open()?;
+        let ts = now();
+        conn.execute(
+            "INSERT INTO templates (name, display_name, format, subject, body, variables, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![name, display_name, format, subject, body, variables, ts],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn update_template(
+        &self,
+        id: i64,
+        name: &str,
+        display_name: &str,
+        format: &str,
+        subject: &str,
+        body: &str,
+        variables: &str,
+    ) -> anyhow::Result<bool> {
+        let conn = self.open()?;
+        let changed = conn.execute(
+            "UPDATE templates
+             SET name = ?2, display_name = ?3, format = ?4, subject = ?5, body = ?6,
+                 variables = ?7, updated_at = ?8
+             WHERE id = ?1",
+            params![id, name, display_name, format, subject, body, variables, now()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn duplicate_template(&self, id: i64) -> anyhow::Result<Option<TemplateDto>> {
+        let Some(src) = self.template(id)? else {
+            return Ok(None);
+        };
+        let conn = self.open()?;
+        let base = src.name.split(" 副本").next().unwrap_or(&src.name).trim();
+        let mut n = 1;
+        let new_name = loop {
+            let candidate = if n == 1 {
+                format!("{base} 副本")
+            } else {
+                format!("{base} 副本 {n}")
+            };
+            let exists: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM templates WHERE name = ?1",
+                [&candidate],
+                |row| row.get(0),
+            )?;
+            if exists == 0 {
+                break candidate;
+            }
+            n += 1;
+        };
+        let ts = now();
+        conn.execute(
+            "INSERT INTO templates (name, display_name, format, subject, body, variables, copied_from, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            params![
+                new_name,
+                src.display_name,
+                src.format,
+                src.subject,
+                src.body,
+                src.variables,
+                id,
+                ts
+            ],
+        )?;
+        self.template(conn.last_insert_rowid())
+    }
+
+    pub fn delete_template(&self, id: i64) -> anyhow::Result<bool> {
+        let conn = self.open()?;
+        let changed = conn.execute("DELETE FROM templates WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn create_campaign(
+        &self,
+        name: &str,
+        template_id: i64,
+        sender_ids: &[i64],
+        per_sender_cap: i64,
+        gap_seconds: f64,
+        batch_size: i64,
+        batch_interval: f64,
+    ) -> anyhow::Result<i64> {
+        let conn = self.open()?;
+        conn.execute(
+            "INSERT INTO campaigns
+             (name, template_id, sender_ids, per_sender_cap, gap_seconds, batch_size, batch_interval, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'draft', ?8)",
+            params![
+                name,
+                template_id,
+                serde_json::to_string(sender_ids)?,
+                per_sender_cap,
+                gap_seconds,
+                batch_size,
+                batch_interval,
+                now()
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_campaigns(&self) -> anyhow::Result<Vec<CampaignDto>> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, template_id, sender_ids, per_sender_cap, gap_seconds,
+                    batch_size, batch_interval, status, total, sent, failed,
+                    created_at, started_at, finished_at
+             FROM campaigns ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map([], campaign_from_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn campaign(&self, id: i64) -> anyhow::Result<Option<CampaignDto>> {
+        let conn = self.open()?;
+        let row = conn
+            .query_row(
+                "SELECT id, name, template_id, sender_ids, per_sender_cap, gap_seconds,
+                        batch_size, batch_interval, status, total, sent, failed,
+                        created_at, started_at, finished_at
+                 FROM campaigns WHERE id = ?1",
+                [id],
+                campaign_from_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn start_campaign(&self, id: i64) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE campaigns
+             SET status = 'running',
+                 started_at = CASE WHEN started_at = 0 THEN ?2 ELSE started_at END,
+                 finished_at = 0
+             WHERE id = ?1",
+            params![id, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_campaign_status(&self, id: i64, status: &str) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE campaigns
+             SET status = ?2,
+                 finished_at = CASE
+                     WHEN ?2 IN ('done', 'aborted') THEN ?3
+                     ELSE finished_at
+                 END
+             WHERE id = ?1",
+            params![id, status, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_campaign_total(&self, id: i64, total: i64) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE campaigns SET total = ?2 WHERE id = ?1",
+            params![id, total],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_campaign_if_idle(&self, id: i64) -> anyhow::Result<bool> {
+        let conn = self.open()?;
+        let active: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE campaign_id = ?1 AND status IN ('queued', 'sending')",
+            [id],
+            |row| row.get(0),
+        )?;
+        if active > 0 {
+            return Ok(false);
+        }
+        let changed = conn.execute(
+            "UPDATE campaigns SET status = 'done', finished_at = ?2
+             WHERE id = ?1 AND status = 'running'",
+            params![id, now()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn abort_queued_jobs(&self, campaign_id: i64) -> anyhow::Result<usize> {
+        let conn = self.open()?;
+        let changed = conn.execute(
+            "UPDATE jobs SET status = 'aborted'
+             WHERE campaign_id = ?1 AND status = 'queued'",
+            [campaign_id],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn insert_jobs(&self, jobs: &[NewJob]) -> anyhow::Result<usize> {
+        let mut conn = self.open()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO jobs
+                 (campaign_id, recipient_id, sender_id, from_name, to_email, subject, body,
+                  format, status, scheduled_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9)",
+            )?;
+            for job in jobs {
+                stmt.execute(params![
+                    job.campaign_id,
+                    job.recipient_id,
+                    job.sender_id,
+                    job.from_name,
+                    job.to_email,
+                    job.subject,
+                    job.body,
+                    job.format,
+                    job.scheduled_at
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(jobs.len())
+    }
+
+    pub fn next_queued_job(&self, campaign_id: i64, at: f64) -> anyhow::Result<Option<JobDto>> {
+        let conn = self.open()?;
+        let row = conn
+            .query_row(
+                "SELECT j.id, j.campaign_id, j.sender_id, COALESCE(s.email, ''), j.to_email,
+                        j.subject, j.body, j.from_name, j.format, j.status, j.attempts,
+                        j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id
+                 FROM jobs j LEFT JOIN senders s ON s.id = j.sender_id
+                 WHERE j.campaign_id = ?1 AND j.status = 'queued' AND j.scheduled_at <= ?2
+                 ORDER BY j.scheduled_at, j.id LIMIT 1",
+                params![campaign_id, at],
+                job_from_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn set_job_sending(&self, job_id: i64, sender_id: i64) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE jobs SET status = 'sending', sender_id = ?2 WHERE id = ?1",
+            params![job_id, sender_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn job_sent(&self, job_id: i64, message_id: &str, at: f64) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE jobs SET status = 'sent', message_id = ?2, sent_at = ?3, error = ''
+             WHERE id = ?1",
+            params![job_id, message_id, at],
+        )?;
+        Ok(())
+    }
+
+    pub fn job_requeue(&self, job_id: i64, error: &str) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE jobs SET status = 'queued', error = ?2 WHERE id = ?1",
+            params![job_id, error],
+        )?;
+        Ok(())
+    }
+
+    pub fn job_retry(&self, job_id: i64, at: f64, error: &str) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE jobs
+             SET status = 'queued', attempts = attempts + 1, scheduled_at = ?2, error = ?3
+             WHERE id = ?1",
+            params![job_id, at, error],
+        )?;
+        Ok(())
+    }
+
+    pub fn job_failed(&self, job_id: i64, error: &str) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE jobs SET status = 'failed', error = ?2 WHERE id = ?1",
+            params![job_id, error],
+        )?;
+        Ok(())
+    }
+
+    pub fn sent_count_for_sender(&self, campaign_id: i64, sender_id: i64) -> anyhow::Result<i64> {
+        let conn = self.open()?;
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM jobs
+             WHERE campaign_id = ?1 AND sender_id = ?2 AND status IN ('sent', 'sending')",
+            params![campaign_id, sender_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn record_recipient_sent(&self, id: i64, at: f64) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE recipients
+             SET state = 'sent', last_sent_at = ?2, send_count = send_count + 1, last_error = ''
+             WHERE id = ?1",
+            params![id, at],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_recipient_failed(&self, id: i64, error: &str) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE recipients SET state = 'failed', last_error = ?2 WHERE id = ?1",
+            params![id, error],
+        )?;
+        Ok(())
+    }
+
+    pub fn increment_campaign_sent(&self, id: i64) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute("UPDATE campaigns SET sent = sent + 1 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn increment_campaign_failed(&self, id: i64) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE campaigns SET failed = failed + 1 WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    pub fn campaign_stats(&self, id: i64) -> anyhow::Result<Option<CampaignStats>> {
+        let Some(campaign) = self.campaign(id)? else {
+            return Ok(None);
+        };
+        let conn = self.open()?;
+        let mut stmt = conn.prepare(
+            "SELECT status, COUNT(*) FROM jobs WHERE campaign_id = ?1 GROUP BY status",
+        )?;
+        let counts = stmt.query_map([id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut stats = CampaignStats {
+            id: campaign.id,
+            name: campaign.name,
+            status: campaign.status,
+            total: campaign.total,
+            sent: campaign.sent,
+            failed: campaign.failed,
+            started_at: campaign.started_at,
+            finished_at: campaign.finished_at,
+            ..Default::default()
+        };
+        for item in counts {
+            let (status, count) = item?;
+            match status.as_str() {
+                "queued" => stats.queued = count,
+                "sending" => stats.sending = count,
+                "aborted" => stats.aborted = count,
+                "failed" => stats.failed = count,
+                "sent" => stats.sent = count,
+                _ => {}
+            }
+        }
+        stats.remaining = stats.total - stats.sent - stats.failed - stats.aborted;
+        Ok(Some(stats))
+    }
+
+    pub fn list_jobs(&self, campaign_id: i64, limit: i64) -> anyhow::Result<Vec<JobDto>> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare(
+            "SELECT j.id, j.campaign_id, j.sender_id, COALESCE(s.email, ''), j.to_email,
+                    j.subject, j.body, j.from_name, j.format, j.status, j.attempts,
+                    j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id
+             FROM jobs j LEFT JOIN senders s ON s.id = j.sender_id
+             WHERE j.campaign_id = ?1 ORDER BY j.id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![campaign_id, limit], job_from_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn pick_running_campaign(&self) -> anyhow::Result<Option<CampaignDto>> {
+        let conn = self.open()?;
+        let row = conn
+            .query_row(
+                "SELECT id, name, template_id, sender_ids, per_sender_cap, gap_seconds,
+                        batch_size, batch_interval, status, total, sent, failed,
+                        created_at, started_at, finished_at
+                 FROM campaigns WHERE status = 'running'
+                 ORDER BY started_at, id LIMIT 1",
+                [],
+                campaign_from_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn recover_sending_jobs(&self) -> anyhow::Result<usize> {
+        let conn = self.open()?;
+        let changed = conn.execute(
+            "UPDATE jobs SET status = 'queued', attempts = attempts + 1
+             WHERE status = 'sending'",
+            [],
+        )?;
+        Ok(changed)
+    }
+
+    /// 建队列时挑出可发送的收件人：待发/失败、30 天内没发过、没有排队中的 job。
+    pub fn eligible_recipients(&self, dedupe_days: i64) -> anyhow::Result<Vec<RecipientDto>> {
+        let conn = self.open()?;
+        let cutoff = now() - dedupe_days as f64 * 86_400.0;
+        let mut stmt = conn.prepare(
+            "SELECT r.id, r.email, r.name, r.tags, r.state, r.last_sent_at,
+                    r.send_count, r.last_error, r.created_at
+             FROM recipients r
+             WHERE r.state IN ('pending', 'failed')
+               AND (r.last_sent_at = 0 OR r.last_sent_at < ?1)
+               AND NOT EXISTS (
+                   SELECT 1 FROM jobs j
+                   WHERE j.recipient_id = r.id AND j.status IN ('queued', 'sending')
+               )
+             ORDER BY r.id",
+        )?;
+        let rows = stmt.query_map([cutoff], |row| {
+            Ok(RecipientDto {
+                id: row.get(0)?,
+                email: row.get(1)?,
+                name: row.get(2)?,
+                tags: row.get(3)?,
+                state: row.get(4)?,
+                last_sent_at: row.get(5)?,
+                send_count: row.get(6)?,
+                last_error: row.get(7)?,
+                created_at: row.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn count_senders(&self) -> anyhow::Result<i64> {

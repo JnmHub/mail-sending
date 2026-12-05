@@ -1,9 +1,13 @@
 pub mod api;
+pub mod campaigns;
 pub mod config;
 pub mod credentials;
 pub mod db;
 pub mod oauth;
+pub mod recipients;
+pub mod scheduler;
 pub mod smtp;
+pub mod templates;
 pub mod tokens;
 
 use tracing_subscriber::EnvFilter;

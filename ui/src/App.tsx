@@ -12,11 +12,15 @@ import {
   Users,
 } from "lucide-react"
 import { toast } from "sonner"
-import { AppSidebar } from "@/components/app-sidebar"
+import { AppSidebar, type PageKey } from "@/components/app-sidebar"
 import { ImportDialog } from "@/components/senders/import-dialog"
 import { SenderEditDialog } from "@/components/senders/sender-edit-dialog"
 import { SenderSendDialog } from "@/components/senders/send-dialog"
 import { SenderTable } from "@/components/senders/sender-table"
+import { CampaignsPage } from "@/pages/campaigns-page"
+import { LogsPage } from "@/pages/logs-page"
+import { RecipientsPage } from "@/pages/recipients-page"
+import { TemplatesPage } from "@/pages/templates-page"
 import {
   Alert,
   AlertDescription,
@@ -104,6 +108,7 @@ function StatCard({
 }
 
 export default function App() {
+  const [page, setPage] = useState<PageKey>("senders")
   const [senders, setSenders] = useState<Sender[]>([])
   const [health, setHealth] = useState<Health | null>(null)
   const [loading, setLoading] = useState(true)
@@ -200,8 +205,22 @@ export default function App() {
   return (
     <TooltipProvider>
       <SidebarProvider>
-        <AppSidebar senderCount={senders.length} />
+        <AppSidebar
+          activePage={page}
+          onNavigate={setPage}
+          senderCount={senders.length}
+        />
         <SidebarInset className="min-w-0">
+          {page === "recipients" ? (
+            <RecipientsPage />
+          ) : page === "templates" ? (
+            <TemplatesPage />
+          ) : page === "campaigns" ? (
+            <CampaignsPage />
+          ) : page === "logs" ? (
+            <LogsPage />
+          ) : (
+            <>
           <header className="flex h-14 shrink-0 items-center gap-2 border-b px-4">
             <SidebarTrigger className="-ml-1" />
             <Separator orientation="vertical" className="mr-2 h-4" />
@@ -371,6 +390,8 @@ export default function App() {
               。refresh_token 等同邮箱控制权，不要分享或提交到 Git。
             </p>
           </div>
+            </>
+          )}
         </SidebarInset>
 
         <ImportDialog

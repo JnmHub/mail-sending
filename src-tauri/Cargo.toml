@@ -1,6 +1,6 @@
 [package]
 name = "mail-sending"
-version = "0.2.0"
+version = "0.3.0"
 description = "Outlook / Hotmail 邮箱池群发器"
 edition = "2021"
 rust-version = "1.77"
@@ -32,6 +32,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "rustls-tls", "smtp-transport"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 uuid = { version = "1", features = ["v4"] }
+async-stream = "0.3"
+futures-util = "0.3"
 dirs = "5"
 anyhow = "1"
 thiserror = "2"

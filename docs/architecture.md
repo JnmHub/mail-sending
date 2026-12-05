@@ -35,11 +35,12 @@
 | 持久化 | `db.rs` + `migrations/` | ✅ | schema v2、WAL、`CHECK`、跨日重置 |
 | 换票 + 缓存 | `oauth.rs` + `tokens.rs` | ✅ | `consumers` 端点、5 分钟提前量缓存 |
 | SMTP 投递 | `smtp.rs` | ✅ | lettre + STARTTLS + 显式 XOAUTH2 + 单收件人 |
-| API | `api.rs` | ✅ 部分 | health / senders / import / verify / patch / test-send |
-| GUI | `ui/`（React + shadcn） | ✅ 骨架 | 账号页、编辑、测试发信；其余页面待建 |
-| Producer | `campaign.rs`（待建） | ⬜ | 入队时渲染快照（§16.2） |
-| Scheduler | `scheduler.rs`（待建） | ⬜ | 单 worker 循环 |
-| AccountPool | `pool.rs`（待建） | 🟡 部分 | 配额/冷却/状态机已在 `db.rs`；选号循环待建 |
+| 收件人 | `recipients.rs` | ✅ | 文本/CSV 行解析、全局去重、退订 |
+| 模板 | `templates.rs` | ✅ | 变量白名单、渲染、HTML→纯文本降级 |
+| 队列生成 | `campaigns.rs` | ✅ | 容量预估、按收件人摊平成单地址 job |
+| 调度 | `scheduler.rs` | ✅ | 全局单 worker、配额/冷却/间隔、暂停/终止 |
+| API | `api.rs` | ✅ | 账号/收件人/模板/群发/SSE |
+| GUI | `ui/`（React + shadcn） | ✅ | 五个页面全部可用 |
 | Verifier | `imap.rs`（待建，可选） | ⬜ | 查 `Sent`、识别退信 |
 
 ### 2.1 状态与持久化
@@ -75,6 +76,8 @@
 - **SMTP 实测**：`sender002@hotmail.com`（id=2）向自己发 2 封，均返回 250 并拿到
   `Message-ID`；账号状态 `cold → warming`，`sent_today = 2`。第二封用 UTF-8 JSON 传入
   「邮件助理」+ 中文主题，验证 RFC 2047 编码链路。
+- **群发闭环实测**：导入 1 个收件人、建 1 个纯文本模板、建 1 个单账号任务；start 后 worker
+  生成 1 个 job 并投递成功，任务 `done`，账号 `sent_today = 3`。
 - 注意：lettre 默认只启用 `PLAIN/LOGIN`，必须在 `smtp.rs` 显式 `authentication([Xoauth2])`，
   否则会报「No compatible authentication mechanism」。
 
@@ -88,11 +91,35 @@
 | `PATCH` | `/api/mailer/senders/{id}` | `{display_name?, day_quota?, enabled?}` |
 | `POST` | `/api/mailer/senders/{id}/verify` | 真实换票探活，轮换 token 立即落盘 |
 | `POST` | `/api/mailer/senders/{id}/test-send` | **规范外调试端点**：单封真实发信，计入配额与状态 |
+| `GET` | `/api/mailer/recipients` | `?state=&q=&page=&page_size=`，含状态计数 |
+| `POST` | `/api/mailer/recipients/import` | `{text, tags?}`，一行 `email[,name[,tags]]` |
+| `POST` | `/api/mailer/recipients/import-to-unsubscribe` | 加入退订黑名单 |
+| `DELETE` | `/api/mailer/recipients/{id}` | 已进入队列时拒绝 |
+| `GET/POST` | `/api/mailer/templates` | 列表 / 新建（变量白名单校验） |
+| `PATCH/DELETE` | `/api/mailer/templates/{id}` | 修改 / 删除（被任务引用时拒绝） |
+| `POST` | `/api/mailer/templates/{id}/duplicate` | 名称递增复制 |
+| `POST` | `/api/mailer/templates/{id}/preview` | 渲染首个或指定收件人的效果 |
+| `GET/POST` | `/api/mailer/campaigns` | 列表 / 创建草稿（返回容量预估） |
+| `POST` | `/api/mailer/campaigns/estimate` | 容量与预计天数 |
+| `POST` | `/api/mailer/campaigns/{id}/start` | draft 生成队列；paused 继续 |
+| `POST` | `/api/mailer/campaigns/{id}/pause` | 暂停取新 job，不打断已发出的 |
+| `POST` | `/api/mailer/campaigns/{id}/resume` | 继续 |
+| `POST` | `/api/mailer/campaigns/{id}/abort` | 终止，剩余 queued → aborted |
+| `GET` | `/api/mailer/campaigns/{id}/jobs` | 逐封日志（`?limit=`） |
+| `GET` | `/api/mailer/campaigns/{id}/stats` | 统计快照 |
+| `GET` | `/api/mailer/campaigns/{id}/stats/stream` | **SSE**，每秒推送 `stats` 事件 |
 
 `test-send` 请求体：`{to, subject, text, html?, display_name?}`。`text` 始终必填；`html` 存在时
 邮件为 `multipart/alternative`（§16.1）。返回 `{ok, message_id, warnings}`，业务失败也返回 200。
 
-UI 侧目前只有「发件账号」页（导入、编辑、验证、测试发信）；收件人/模板/群发/日志为占位导航。
+### 2.5 与规范参考实现的差异
+
+- **队列一次生成全部收件人**：规范 §17.2 只生成「今天容量」内的 job，第二天再补；本实现一次性生成
+  全部单收件人 job，`queued` 跨天保留，调度时按当天配额挑选。好处是暂停/重启/跨天逻辑简单，
+  不变量不变（仍是一封一个收件人）。
+- **去重窗口固定 30 天**：`dedupe_days` 尚未做成任务参数（Q7）。
+- **HTML 降级由 `html_to_text` 自动生成**：Q6 选择「自动转换」，模板只存一份 HTML。
+- **单 worker**：全局串行，够用且不易触发风控（Q11）。
 
 ## 3. 关键流程
 
@@ -106,7 +133,7 @@ UI 侧目前只有「发件账号」页（导入、编辑、验证、测试发�
 6. 按结果落库：`sent` / `throttled`（账号冷却 24h）/ `failed`（550）/ 重试（transient，指数退避，最多 3 次）。
 7. 写 `events`；更新 `campaigns.sent/failed`；更新 `recipients`。
 
-> v0.2 已实现第 3–6 步的单封路径（`test-send`），但第 1–2 步的队列与选号仍在 `scheduler.rs` / `pool.rs`。
+> v0.3 已把第 1–7 步接到 `scheduler.rs`：全局单 worker 挑 job、按配额选号、暂停/终止与 SSE 统计。
 
 ### 3.2 断点续跑
 

@@ -22,15 +22,25 @@ import {
   SidebarSeparator,
 } from "@/components/ui/sidebar"
 
-const nav = [
-  { title: "发件账号", icon: Users, implemented: true },
-  { title: "收件人", icon: Contact, implemented: false },
-  { title: "发件模板", icon: LayoutTemplate, implemented: false },
-  { title: "群发任务", icon: Send, implemented: false },
-  { title: "发送日志", icon: ScrollText, implemented: false },
+export const NAV_ITEMS = [
+  { key: "senders", title: "发件账号", icon: Users },
+  { key: "recipients", title: "收件人", icon: Contact },
+  { key: "templates", title: "发件模板", icon: LayoutTemplate },
+  { key: "campaigns", title: "群发任务", icon: Send },
+  { key: "logs", title: "发送日志", icon: ScrollText },
 ] as const
 
-export function AppSidebar({ senderCount }: { senderCount: number }) {
+export type PageKey = (typeof NAV_ITEMS)[number]["key"]
+
+export function AppSidebar({
+  activePage,
+  onNavigate,
+  senderCount,
+}: {
+  activePage: PageKey
+  onNavigate: (page: PageKey) => void
+  senderCount: number
+}) {
   return (
     <Sidebar collapsible="icon">
       <SidebarHeader>
@@ -56,23 +66,18 @@ export function AppSidebar({ senderCount }: { senderCount: number }) {
           <SidebarGroupLabel>工作台</SidebarGroupLabel>
           <SidebarGroupContent>
             <SidebarMenu>
-              {nav.map((item) => (
-                <SidebarMenuItem key={item.title}>
+              {NAV_ITEMS.map((item) => (
+                <SidebarMenuItem key={item.key}>
                   <SidebarMenuButton
-                    isActive={item.implemented}
-                    disabled={!item.implemented}
+                    isActive={activePage === item.key}
                     tooltip={item.title}
+                    onClick={() => onNavigate(item.key)}
                   >
                     <item.icon />
                     <span>{item.title}</span>
                   </SidebarMenuButton>
-                  {item.title === "发件账号" && senderCount > 0 ? (
+                  {item.key === "senders" && senderCount > 0 ? (
                     <SidebarMenuBadge>{senderCount}</SidebarMenuBadge>
-                  ) : null}
-                  {!item.implemented ? (
-                    <SidebarMenuBadge className="text-muted-foreground">
-                      待建
-                    </SidebarMenuBadge>
                   ) : null}
                 </SidebarMenuItem>
               ))}
@@ -82,7 +87,7 @@ export function AppSidebar({ senderCount }: { senderCount: number }) {
       </SidebarContent>
       <SidebarFooter>
         <div className="px-2 py-1 text-xs text-muted-foreground group-data-[collapsible=icon]:hidden">
-          v0.2.0 · 本地模式
+          v0.3.0 · 本地模式
         </div>
       </SidebarFooter>
       <SidebarRail />

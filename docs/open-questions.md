@@ -1,6 +1,6 @@
 # 待决问题
 
-> 状态：Q1–Q3 已定；Q4–Q7 仍阻塞完整发信链路。每条都给出建议，需要项目所有者确认。
+> 状态：Q1–Q3、Q5–Q7、Q9、Q11、Q13 已定/已实现；Q4、Q10、Q12 仍待确认。
 > 规范没覆盖的问题记在这里，确认后回填 `docs/spec/` 或 ADR。
 
 ## 已解决
@@ -11,6 +11,12 @@
 | Q2 | 前后端通道 | **本地 HTTP**（axum `127.0.0.1:17321`）+ REST；开发期 Vite 代理 `/api` | ADR-0001 |
 | Q3 | 凭据文件来源 | 源文件 `workbuddy-proto-20261113/run/outlook-mailboxes.txt`；已复制到本仓库 `run/`（gitignore）。解析顺序见 [architecture.md §2.2](architecture.md#22-数据与凭据路径) | architecture |
 | Q8 | `jobs.status` 缺 `aborted` | schema 已加入 `aborted` 并加 `CHECK` | `migrations/001_init.sql` |
+| Q5 | 断点续跑 | 启动时把 `sending` 退回 `queued` 并 `attempts+1`（§17.4）；结果未知可能重发的风险保留 | `db::recover_sending_jobs` |
+| Q6 | HTML 纯文本降级 | 自动用 `templates::html_to_text` 生成；模板仍只存 HTML | `src/templates.rs` |
+| Q7 | 收件人导入/去重 | 一行 `email[,name[,tags]]`，逗号或 Tab；文件内 + DB 双重去重；N 固定 30 天 | `src/recipients.rs` |
+| Q9 | 暂停/终止语义 | 暂停不打断已取出的 job；终止把剩余 `queued → aborted`，不可恢复 | `scheduler.rs` + `api.rs` |
+| Q11 | 并发模型 | 全局单 worker，任务串行 | `scheduler.rs` |
+| Q13 | 变量校验 | 白名单 `email/name/sender_name/date`，其他变量保存时拒绝 | `templates::validate` |
 
 ## P0 · 阻塞完整链路
 
@@ -25,21 +31,21 @@
 
 - 规范 §17.4 直接退回 `queued`，但可能重复发送「已发出但没来得及落库」的邮件。
 - 建议：退回前用 IMAP 查 `Sent` 确认；或标记 `needs_review` 让用户决定。v1 可先按规范实现并记录风险。
-- 状态：未决。
+- 状态：按规范实现（已记录风险）。
 
 ### Q6. HTML 模板的 `text/plain` 降级怎么生成？
 
 - 规范 §16.1 要求必须带降级，但没规定来源。
 - 选项：① 自动转换（`html2text`）；② 模板里额外存一份 plain；③ 用户手填。
 - 建议：① 自动生成 + 编辑器可改（需要给 `templates` 加 `body_text` 字段）。
-- 状态：未决。
+- 状态：采用 ① 自动转换（`html_to_text`）；暂未加 `body_text` 字段。
 
 ### Q7. 收件人导入格式与去重规则
 
 - 规范只说粘贴 / .txt / .csv，`name`、`tags` 可选。
 - 需要定：CSV 是否有表头、列顺序、分隔符；`tags` 是导入级还是行级；N 天去重的 N 是否可配。
 - 建议：一行一个地址；CSV 支持 `email,name,tags` 无表头 + 自动识别表头；N 全局默认 30，可按任务覆盖。
-- 状态：未决（不影响发件账号页）。
+- 状态：已按「一行 `email[,name[,tags]]`，逗号或 Tab，无表头」实现；N 暂固定 30。
 
 ## P1 · 不阻塞但需尽早定
 
@@ -48,7 +54,7 @@
 - 暂停：停止取新 job，正在发的那封是否等它发完？
 - 终止：`aborted` 的 job 是否还能「恢复」？
 - 建议：暂停等当前封完成；终止不可恢复，但保留日志。
-- 状态：待确认。
+- 状态：已按此实现（暂停不打断已取出的 job；终止把剩余 `queued → aborted`）。
 
 ### Q10. IMAP 核对是否进 v1？
 
@@ -60,7 +66,7 @@
 
 - 同一时刻允许多少个 campaign？单 worker 串行最简单，也最不容易触发限流。
 - 建议：全局单 worker；任务排队。
-- 状态：待确认。
+- 状态：已实现全局单 worker。
 
 ### Q12. 关闭窗口后是否继续发信？
 
@@ -72,7 +78,7 @@
 
 - 规范 §16.5 要求变量未定义阻止保存。需要固定变量白名单（`email`/`name`/`sender_name`/`date`），其他 `{{x}}` 视为错误？
 - 建议：白名单外一律报错并列出变量名。
-- 状态：待确认。
+- 状态：已实现白名单校验（保存时报错）。
 
 ## P2 · 后续
 
@@ -93,3 +99,4 @@
 - v0.2 已接 SMTP：lettre 必须显式 `Mechanism::Xoauth2`；`554 + OutboundSpamException` 落 24h 冷却。
 - `POST /senders/{id}/test-send` 是**规范外调试端点**，会真实发信并计入配额，后续由 campaign 复用同一 `smtp::send`。
 - 中文主题/显示名按 RFC 2047 编码，单元测试已断言；收件箱人工确认（B4）仍待做。
+- v0.3 队列在 start 时一次性生成全部收件人 job，配额在调度时按当天计算；与规范 §17.2「只生成当天容量」不同，见 [architecture.md §2.5](architecture.md#25-与规范参考实现的差异)。

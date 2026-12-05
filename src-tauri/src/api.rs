@@ -1,23 +1,27 @@
 use crate::{
-    config,
-    credentials,
-    db::{self, Db, SenderDto},
-    oauth,
+    campaigns, config, credentials,
+    db::{
+        self, CampaignDto, CampaignStats, Db, JobDto, SenderDto, TemplateDto,
+    },
+    oauth, recipients, scheduler,
     smtp::{self, SendFailure, SendOutcome},
+    templates,
     tokens::{TokenCache, TokenError},
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderValue, Method, StatusCode},
-    response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    routing::{delete, get, patch, post},
     Json, Router,
 };
+use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{convert::Infallible, path::PathBuf, sync::Arc, time::Duration};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 #[derive(Clone)]
@@ -66,12 +70,51 @@ pub fn router(state: AppState) -> Router {
         .route("/api/mailer/senders/{id}", patch(patch_sender))
         .route("/api/mailer/senders/{id}/verify", post(verify_sender))
         .route("/api/mailer/senders/{id}/test-send", post(test_send))
+        .route("/api/mailer/recipients", get(list_recipients))
+        .route("/api/mailer/recipients/import", post(import_recipients))
+        .route(
+            "/api/mailer/recipients/import-to-unsubscribe",
+            post(import_unsubscribe),
+        )
+        .route("/api/mailer/recipients/{id}", delete(delete_recipient))
+        .route(
+            "/api/mailer/templates",
+            get(list_templates).post(create_template),
+        )
+        .route(
+            "/api/mailer/templates/{id}",
+            patch(update_template).delete(delete_template),
+        )
+        .route(
+            "/api/mailer/templates/{id}/duplicate",
+            post(duplicate_template),
+        )
+        .route(
+            "/api/mailer/templates/{id}/preview",
+            post(preview_template),
+        )
+        .route(
+            "/api/mailer/campaigns",
+            get(list_campaigns).post(create_campaign),
+        )
+        .route("/api/mailer/campaigns/estimate", post(estimate_campaign))
+        .route("/api/mailer/campaigns/{id}/start", post(start_campaign))
+        .route("/api/mailer/campaigns/{id}/pause", post(pause_campaign))
+        .route("/api/mailer/campaigns/{id}/resume", post(resume_campaign))
+        .route("/api/mailer/campaigns/{id}/abort", post(abort_campaign))
+        .route("/api/mailer/campaigns/{id}/jobs", get(list_jobs))
+        .route("/api/mailer/campaigns/{id}/stats", get(campaign_stats))
+        .route(
+            "/api/mailer/campaigns/{id}/stats/stream",
+            get(campaign_stats_stream),
+        )
         .layer(cors)
         .with_state(state)
 }
 
 pub async fn serve(listener: std::net::TcpListener, state: AppState) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::from_std(listener)?;
+    scheduler::spawn(state.clone());
     axum::serve(listener, router(state)).await?;
     Ok(())
 }
@@ -412,6 +455,7 @@ async fn test_send(
                 state
                     .db
                     .insert_event(
+                        None,
                         Some(id),
                         "info",
                         "send",
@@ -457,6 +501,7 @@ async fn test_send(
                 state
                     .db
                     .insert_event(
+                        None,
                         Some(id),
                         level,
                         "send_failed",
@@ -517,4 +562,577 @@ fn handle_oauth_failure(
         "error": code,
         "detail": detail,
     })))
+}
+
+#[derive(Debug, Deserialize)]
+struct RecipientQuery {
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    q: String,
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+async fn list_recipients(
+    State(state): State<AppState>,
+    Query(query): Query<RecipientQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
+    let offset = (page - 1) * page_size;
+    let (items, total) = state
+        .db
+        .list_recipients(query.state.trim(), query.q.trim(), page_size, offset)
+        .map_err(ApiError::db)?;
+    let counts = state
+        .db
+        .recipient_counts()
+        .map_err(ApiError::db)?
+        .into_iter()
+        .map(|(name, count)| json!({ "state": name, "count": count }))
+        .collect::<Vec<_>>();
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "counts": counts,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportRecipientsBody {
+    text: String,
+    #[serde(default)]
+    tags: String,
+}
+
+async fn import_recipients(
+    State(state): State<AppState>,
+    Json(body): Json<ImportRecipientsBody>,
+) -> Result<Json<Value>, ApiError> {
+    if body.text.len() > 5 * 1024 * 1024 {
+        return Err(ApiError::bad("file_too_large", "导入文本超过 5 MB"));
+    }
+    let (rows, issues) = recipients::parse_text(&body.text);
+    let stats = state
+        .db
+        .import_recipients(&rows, body.tags.trim())
+        .map_err(ApiError::db)?;
+    let issues = issues
+        .iter()
+        .take(50)
+        .map(|issue| json!({ "line": issue.line, "reason": issue.reason }))
+        .collect::<Vec<_>>();
+    Ok(Json(json!({
+        "total": stats.total,
+        "added": stats.added,
+        "skipped": stats.skipped,
+        "invalid": issues.len(),
+        "issues": issues,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct TextBody {
+    text: String,
+}
+
+async fn import_unsubscribe(
+    State(state): State<AppState>,
+    Json(body): Json<TextBody>,
+) -> Result<Json<Value>, ApiError> {
+    let (rows, issues) = recipients::parse_text(&body.text);
+    let mut added = 0;
+    for row in &rows {
+        if state
+            .db
+            .unsubscribe_email(&row.email)
+            .map_err(ApiError::db)?
+        {
+            added += 1;
+        }
+    }
+    Ok(Json(json!({
+        "total": rows.len(),
+        "added": added,
+        "invalid": issues.len(),
+    })))
+}
+
+async fn delete_recipient(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    match state.db.delete_recipient(id) {
+        Ok(true) => Ok(Json(json!({ "ok": true }))),
+        Ok(false) => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "收件人不存在",
+        )),
+        Err(err) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "in_use",
+            format!("该收件人已在发送队列中，不能删除：{err}"),
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TemplateBody {
+    name: String,
+    display_name: String,
+    format: String,
+    subject: String,
+    body: String,
+}
+
+async fn list_templates(State(state): State<AppState>) -> Result<Json<Vec<TemplateDto>>, ApiError> {
+    Ok(Json(state.db.list_templates().map_err(ApiError::db)?))
+}
+
+async fn create_template(
+    State(state): State<AppState>,
+    Json(body): Json<TemplateBody>,
+) -> Result<Json<TemplateDto>, ApiError> {
+    let format = body.format.trim();
+    let variables = templates::validate(
+        &body.name,
+        &body.display_name,
+        format,
+        &body.subject,
+        &body.body,
+    )
+    .map_err(|err| ApiError::bad("invalid_template", err))?;
+    let id = state
+        .db
+        .create_template(
+            body.name.trim(),
+            body.display_name.trim(),
+            format,
+            &body.subject,
+            &body.body,
+            &variables,
+        )
+        .map_err(ApiError::db)?;
+    let template = state
+        .db
+        .template(id)
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "模板不存在"))?;
+    Ok(Json(template))
+}
+
+async fn update_template(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<TemplateBody>,
+) -> Result<Json<TemplateDto>, ApiError> {
+    let format = body.format.trim();
+    let variables = templates::validate(
+        &body.name,
+        &body.display_name,
+        format,
+        &body.subject,
+        &body.body,
+    )
+    .map_err(|err| ApiError::bad("invalid_template", err))?;
+    let changed = state
+        .db
+        .update_template(
+            id,
+            body.name.trim(),
+            body.display_name.trim(),
+            format,
+            &body.subject,
+            &body.body,
+            &variables,
+        )
+        .map_err(ApiError::db)?;
+    if !changed {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "模板不存在",
+        ));
+    }
+    let template = state
+        .db
+        .template(id)
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "模板不存在"))?;
+    Ok(Json(template))
+}
+
+async fn duplicate_template(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<TemplateDto>, ApiError> {
+    let template = state
+        .db
+        .duplicate_template(id)
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "模板不存在"))?;
+    Ok(Json(template))
+}
+
+async fn delete_template(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    match state.db.delete_template(id) {
+        Ok(true) => Ok(Json(json!({ "ok": true }))),
+        Ok(false) => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "模板不存在",
+        )),
+        Err(err) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "in_use",
+            format!("模板已被群发任务引用，不能删除：{err}"),
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PreviewBody {
+    #[serde(default)]
+    recipient_id: Option<i64>,
+}
+
+async fn preview_template(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<PreviewBody>,
+) -> Result<Json<Value>, ApiError> {
+    let template = state
+        .db
+        .template(id)
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "模板不存在"))?;
+
+    let recipient = match body.recipient_id {
+        Some(recipient_id) => state.db.recipient(recipient_id).map_err(ApiError::db)?,
+        None => state
+            .db
+            .list_recipients("", "", 1, 0)
+            .map_err(ApiError::db)?
+            .0
+            .into_iter()
+            .next(),
+    };
+
+    let (email, name) = recipient
+        .map(|item| (item.email, item.name))
+        .unwrap_or_else(|| ("sample@example.com".to_string(), "示例".to_string()));
+    let data = templates::RenderData::new(&email, &name, &template.display_name);
+    let subject = templates::render(&template.subject, &data);
+    let body_rendered = templates::render(&template.body, &data);
+    let text_preview = if template.format == "html" {
+        templates::html_to_text(&body_rendered)
+    } else {
+        body_rendered.clone()
+    };
+
+    Ok(Json(json!({
+        "subject": subject,
+        "body": body_rendered,
+        "text": text_preview,
+        "format": template.format,
+        "display_name": template.display_name,
+        "recipient": { "email": email, "name": name },
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CampaignBody {
+    name: String,
+    template_id: i64,
+    sender_ids: Vec<i64>,
+    per_sender_cap: Option<i64>,
+    gap_seconds: Option<f64>,
+    batch_size: Option<i64>,
+    batch_interval: Option<f64>,
+}
+
+fn validate_campaign_input(
+    state: &AppState,
+    body: &CampaignBody,
+) -> Result<(i64, f64, i64, f64), ApiError> {
+    if body.name.trim().is_empty() {
+        return Err(ApiError::bad("invalid_name", "任务名称不能为空"));
+    }
+    if body.sender_ids.is_empty() {
+        return Err(ApiError::bad("invalid_senders", "至少选择一个发件账号"));
+    }
+    let mut unique = body.sender_ids.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    if unique.len() != body.sender_ids.len() {
+        return Err(ApiError::bad("invalid_senders", "发件账号有重复"));
+    }
+    if state.db.template(body.template_id).map_err(ApiError::db)?.is_none() {
+        return Err(ApiError::bad("invalid_template", "模板不存在"));
+    }
+    for id in &body.sender_ids {
+        if state.db.sender(*id).map_err(ApiError::db)?.is_none() {
+            return Err(ApiError::bad(
+                "invalid_senders",
+                format!("发件账号 {id} 不存在"),
+            ));
+        }
+    }
+
+    let per_sender_cap = body.per_sender_cap.unwrap_or(4);
+    if !(1..=50).contains(&per_sender_cap) {
+        return Err(ApiError::bad("invalid_quota", "单账号配额必须在 1–50"));
+    }
+    let gap_seconds = body.gap_seconds.unwrap_or(3.0);
+    if !(0.5..=600.0).contains(&gap_seconds) {
+        return Err(ApiError::bad("invalid_gap", "同账号间隔必须在 0.5–600 秒"));
+    }
+    let batch_size = body.batch_size.unwrap_or(5);
+    if !(0..=100).contains(&batch_size) {
+        return Err(ApiError::bad("invalid_batch", "批量大小必须在 0–100"));
+    }
+    let batch_interval = body.batch_interval.unwrap_or(45.0);
+    if !(0.0..=3600.0).contains(&batch_interval) {
+        return Err(ApiError::bad("invalid_batch", "批量间隔必须在 0–3600 秒"));
+    }
+
+    Ok((per_sender_cap, gap_seconds, batch_size, batch_interval))
+}
+
+async fn list_campaigns(State(state): State<AppState>) -> Result<Json<Vec<CampaignDto>>, ApiError> {
+    Ok(Json(state.db.list_campaigns().map_err(ApiError::db)?))
+}
+
+async fn create_campaign(
+    State(state): State<AppState>,
+    Json(body): Json<CampaignBody>,
+) -> Result<Json<Value>, ApiError> {
+    let (per_sender_cap, gap_seconds, batch_size, batch_interval) =
+        validate_campaign_input(&state, &body)?;
+    let id = state
+        .db
+        .create_campaign(
+            body.name.trim(),
+            body.template_id,
+            &body.sender_ids,
+            per_sender_cap,
+            gap_seconds,
+            batch_size,
+            batch_interval,
+        )
+        .map_err(ApiError::db)?;
+    let campaign = state
+        .db
+        .campaign(id)
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "任务不存在"))?;
+    let recipient_count = state
+        .db
+        .eligible_recipients(30)
+        .map_err(ApiError::db)?
+        .len() as i64;
+    let estimate = campaigns::estimate(&state.db, &body.sender_ids, per_sender_cap, recipient_count)
+        .map_err(|err| ApiError::bad("estimate_failed", err))?;
+    Ok(Json(json!({ "campaign": campaign, "estimate": estimate })))
+}
+
+#[derive(Debug, Deserialize)]
+struct EstimateBody {
+    sender_ids: Vec<i64>,
+    per_sender_cap: Option<i64>,
+    recipient_count: Option<i64>,
+}
+
+async fn estimate_campaign(
+    State(state): State<AppState>,
+    Json(body): Json<EstimateBody>,
+) -> Result<Json<Value>, ApiError> {
+    if body.sender_ids.is_empty() {
+        return Err(ApiError::bad("invalid_senders", "至少选择一个发件账号"));
+    }
+    let per_sender_cap = body.per_sender_cap.unwrap_or(4);
+    if !(1..=50).contains(&per_sender_cap) {
+        return Err(ApiError::bad("invalid_quota", "单账号配额必须在 1–50"));
+    }
+    let recipient_count = match body.recipient_count {
+        Some(count) => count,
+        None => state
+            .db
+            .eligible_recipients(30)
+            .map_err(ApiError::db)?
+            .len() as i64,
+    };
+    let estimate = campaigns::estimate(&state.db, &body.sender_ids, per_sender_cap, recipient_count)
+        .map_err(|err| ApiError::bad("estimate_failed", err))?;
+    Ok(Json(json!({ "estimate": estimate, "recipient_count": recipient_count })))
+}
+
+async fn start_campaign(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<CampaignDto>, ApiError> {
+    let campaign = state
+        .db
+        .campaign(id)
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "任务不存在"))?;
+    match campaign.status.as_str() {
+        "running" => return Ok(Json(campaign)),
+        "draft" => {
+            let template = state
+                .db
+                .template(campaign.template_id)
+                .map_err(ApiError::db)?
+                .ok_or_else(|| ApiError::bad("invalid_template", "模板不存在"))?;
+            campaigns::build_jobs(&state.db, &campaign, &template, 30)
+                .map_err(|err| ApiError::bad("build_failed", err))?;
+            state.db.start_campaign(id).map_err(ApiError::db)?;
+        }
+        "paused" => {
+            state.db.start_campaign(id).map_err(ApiError::db)?;
+        }
+        _ => {
+            return Err(ApiError::bad(
+                "invalid_status",
+                "只有 draft / paused 的任务可以开始",
+            ))
+        }
+    }
+    let updated = state
+        .db
+        .campaign(id)
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "任务不存在"))?;
+    Ok(Json(updated))
+}
+
+async fn pause_campaign(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let campaign = state
+        .db
+        .campaign(id)
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "任务不存在"))?;
+    if campaign.status != "running" {
+        return Err(ApiError::bad("invalid_status", "只有 running 的任务可以暂停"));
+    }
+    state
+        .db
+        .set_campaign_status(id, "paused")
+        .map_err(ApiError::db)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn resume_campaign(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let campaign = state
+        .db
+        .campaign(id)
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "任务不存在"))?;
+    if campaign.status != "paused" {
+        return Err(ApiError::bad("invalid_status", "只有 paused 的任务可以继续"));
+    }
+    state.db.start_campaign(id).map_err(ApiError::db)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn abort_campaign(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let campaign = state
+        .db
+        .campaign(id)
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "任务不存在"))?;
+    if matches!(campaign.status.as_str(), "done" | "aborted") {
+        return Err(ApiError::bad("invalid_status", "任务已经结束"));
+    }
+    let aborted = state
+        .db
+        .abort_queued_jobs(id)
+        .map_err(ApiError::db)?;
+    state
+        .db
+        .set_campaign_status(id, "aborted")
+        .map_err(ApiError::db)?;
+    Ok(Json(json!({ "ok": true, "aborted": aborted })))
+}
+
+#[derive(Debug, Deserialize)]
+struct JobQuery {
+    limit: Option<i64>,
+}
+
+async fn list_jobs(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<JobQuery>,
+) -> Result<Json<Vec<JobDto>>, ApiError> {
+    if state.db.campaign(id).map_err(ApiError::db)?.is_none() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "任务不存在",
+        ));
+    }
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    Ok(Json(state.db.list_jobs(id, limit).map_err(ApiError::db)?))
+}
+
+async fn campaign_stats(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<CampaignStats>, ApiError> {
+    state
+        .db
+        .campaign_stats(id)
+        .map_err(ApiError::db)?
+        .map(Json)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "任务不存在"))
+}
+
+async fn campaign_stats_stream(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    if state.db.campaign(id).map_err(ApiError::db)?.is_none() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "任务不存在",
+        ));
+    }
+    let db = state.db.clone();
+    let stream = async_stream::stream! {
+        loop {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            match db.campaign_stats(id) {
+                Ok(Some(stats)) => {
+                    let finished = matches!(stats.status.as_str(), "done" | "aborted");
+                    let idle = stats.queued == 0 && stats.sending == 0;
+                    if let Ok(payload) = serde_json::to_string(&stats) {
+                        yield Ok(Event::default().event("stats").data(payload));
+                    }
+                    if finished && idle {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    };
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
