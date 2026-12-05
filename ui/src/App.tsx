@@ -14,6 +14,8 @@ import {
 import { toast } from "sonner"
 import { AppSidebar } from "@/components/app-sidebar"
 import { ImportDialog } from "@/components/senders/import-dialog"
+import { SenderEditDialog } from "@/components/senders/sender-edit-dialog"
+import { SenderSendDialog } from "@/components/senders/send-dialog"
 import { SenderTable } from "@/components/senders/sender-table"
 import {
   Alert,
@@ -51,6 +53,7 @@ type StateFilter = "all" | "available" | "throttled" | "dead"
 
 function isAvailable(sender: Sender) {
   return (
+    sender.enabled &&
     sender.has_token &&
     sender.state !== "dead" &&
     sender.state !== "blocked" &&
@@ -109,6 +112,8 @@ export default function App() {
   const [filter, setFilter] = useState<StateFilter>("all")
   const [importOpen, setImportOpen] = useState(false)
   const [verifying, setVerifying] = useState<Set<number>>(new Set())
+  const [editTarget, setEditTarget] = useState<Sender | null>(null)
+  const [sendTarget, setSendTarget] = useState<Sender | null>(null)
 
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true)
@@ -345,6 +350,8 @@ export default function App() {
                       loading={loading}
                       verifying={verifying}
                       onVerify={(sender) => void handleVerify(sender)}
+                      onEdit={(sender) => setEditTarget(sender)}
+                      onSend={(sender) => setSendTarget(sender)}
                     />
                     {visible.length === 0 ? (
                       <p className="py-6 text-center text-sm text-muted-foreground">
@@ -371,6 +378,24 @@ export default function App() {
           onOpenChange={setImportOpen}
           defaultPath={health?.credentials_path ?? ""}
           onImported={handleImported}
+        />
+
+        <SenderEditDialog
+          sender={editTarget}
+          open={editTarget !== null}
+          onOpenChange={(open) => {
+            if (!open) setEditTarget(null)
+          }}
+          onSaved={() => void load(true)}
+        />
+
+        <SenderSendDialog
+          sender={sendTarget}
+          open={sendTarget !== null}
+          onOpenChange={(open) => {
+            if (!open) setSendTarget(null)
+          }}
+          onSent={() => void load(true)}
         />
       </SidebarProvider>
     </TooltipProvider>

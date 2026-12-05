@@ -1,7 +1,19 @@
-import { LoaderCircle, ShieldCheck } from "lucide-react"
+import {
+  LoaderCircle,
+  MoreHorizontal,
+  Pencil,
+  Send,
+  ShieldCheck,
+} from "lucide-react"
 import { type Sender } from "@/lib/api"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import { Skeleton } from "@/components/ui/skeleton"
 import {
   Table,
@@ -69,6 +81,8 @@ interface SenderTableProps {
   loading: boolean
   verifying: Set<number>
   onVerify: (sender: Sender) => void
+  onEdit: (sender: Sender) => void
+  onSend: (sender: Sender) => void
 }
 
 export function SenderTable({
@@ -76,6 +90,8 @@ export function SenderTable({
   loading,
   verifying,
   onVerify,
+  onEdit,
+  onSend,
 }: SenderTableProps) {
   if (loading && senders.length === 0) {
     return (
@@ -94,11 +110,11 @@ export function SenderTable({
       <Table>
         <TableHeader>
           <TableRow>
-            <TableHead className="min-w-64">账号</TableHead>
+            <TableHead className="min-w-56">账号</TableHead>
             <TableHead>状态</TableHead>
             <TableHead className="text-right">今日配额</TableHead>
             <TableHead className="text-right">累计发送</TableHead>
-            <TableHead className="min-w-48">最近错误</TableHead>
+            <TableHead className="min-w-40">最近错误</TableHead>
             <TableHead className="text-right">操作</TableHead>
           </TableRow>
         </TableHeader>
@@ -133,6 +149,11 @@ export function SenderTable({
                     {!sender.has_token ? (
                       <Badge variant="destructive">无 token</Badge>
                     ) : null}
+                    {!sender.enabled ? (
+                      <Badge variant="outline" className="text-muted-foreground">
+                        已停用
+                      </Badge>
+                    ) : null}
                   </div>
                 </TableCell>
                 <TableCell className="text-right">
@@ -163,19 +184,36 @@ export function SenderTable({
                   )}
                 </TableCell>
                 <TableCell className="text-right">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={busy}
-                    onClick={() => onVerify(sender)}
-                  >
-                    {busy ? (
-                      <LoaderCircle className="animate-spin" />
-                    ) : (
-                      <ShieldCheck />
-                    )}
-                    验证
-                  </Button>
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        disabled={busy}
+                        aria-label="更多操作"
+                      >
+                        {busy ? (
+                          <LoaderCircle className="animate-spin" />
+                        ) : (
+                          <MoreHorizontal />
+                        )}
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" className="w-40">
+                      <DropdownMenuItem onSelect={() => onVerify(sender)}>
+                        <ShieldCheck />
+                        验证换票
+                      </DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => onEdit(sender)}>
+                        <Pencil />
+                        编辑账号
+                      </DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => onSend(sender)}>
+                        <Send />
+                        测试发信
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
                 </TableCell>
               </TableRow>
             )

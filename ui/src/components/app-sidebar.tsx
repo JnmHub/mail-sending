@@ -82,7 +82,7 @@ export function AppSidebar({ senderCount }: { senderCount: number }) {
       </SidebarContent>
       <SidebarFooter>
         <div className="px-2 py-1 text-xs text-muted-foreground group-data-[collapsible=icon]:hidden">
-          v0.1.0 · 本地模式
+          v0.2.0 · 本地模式
         </div>
       </SidebarFooter>
       <SidebarRail />

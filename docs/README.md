@@ -1,7 +1,7 @@
 # 文档索引
 
-> 文档骨架 v0.1 · 2026-12-05
-> 状态：**骨架已落地**。技术栈已定：Tauri v2 + axum + React/Vite/Tailwind/shadcn-ui（[ADR-0001](decisions/0001-rust-gui-stack.md)）。
+> 文档 v0.2 · 2026-12-05
+> 状态：**骨架 + 单封 SMTP 链路已落地**。技术栈：Tauri v2 + axum + React/Vite/Tailwind/shadcn-ui（[ADR-0001](decisions/0001-rust-gui-stack.md)）。
 
 ## 规范原文（权威）
 
@@ -16,10 +16,10 @@
 
 | 文档 | 用途 | 状态 |
 |---|---|---|
-| [architecture.md](architecture.md) | 模块边界、数据流、Rust 技术选型 | 已定稿（v0.1） |
+| [architecture.md](architecture.md) | 模块边界、数据流、Rust 技术选型 | 已定稿（v0.2） |
 | [decisions/0001-rust-gui-stack.md](decisions/0001-rust-gui-stack.md) | GUI / 前端 / 通道选型 | 已接受 |
 | [open-questions.md](open-questions.md) | 实现前必须先回答的问题 | Q1–Q3 已决 |
-| [acceptance.md](acceptance.md) | 可勾选的验收清单 | 骨架项已完成 |
+| [acceptance.md](acceptance.md) | 可勾选的验收清单 | 单封链路已验收 |
 
 ## 文档约定
 

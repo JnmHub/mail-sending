@@ -73,7 +73,7 @@
 - [ ] 关闭窗口后托盘常驻继续发信
 - [ ] 本地 API 加随机 token 后，前端如何获取（Tauri 注入 vs 配置）
 - [ ] SSE 在 `http://tauri.localhost` 下的 CORS/长连接表现
-- [ ] lettre 的 XOAUTH2 支持是否满足 §3.2 的精确格式（SMTP 尚未接入）
+- [x] lettre 的 XOAUTH2 支持满足 §3.2（格式为 `user=…\x01auth=Bearer …\x01\x01`；必须显式声明 `Mechanism::Xoauth2`）
 
 ## 决策记录
 

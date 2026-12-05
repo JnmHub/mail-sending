@@ -32,23 +32,24 @@
 |---|---|---|---|
 | 配置/路径 | `config.rs` | ✅ | 数据目录、端口、凭据解析顺序 |
 | 凭据解析 | `credentials.rs` | ✅ | 4 字段校验、逐行报告 |
-| 持久化 | `db.rs` + `migrations/` | ✅ | schema v1、WAL、`CHECK` |
-| 换票 | `oauth.rs` | ✅ | `consumers` 端点、5 分钟缓存待补 |
-| API | `api.rs` | ✅ 部分 | health / senders / import / verify |
-| GUI | `ui/`（React + shadcn） | ✅ 骨架 | 账号页；其余页面待建 |
+| 持久化 | `db.rs` + `migrations/` | ✅ | schema v2、WAL、`CHECK`、跨日重置 |
+| 换票 + 缓存 | `oauth.rs` + `tokens.rs` | ✅ | `consumers` 端点、5 分钟提前量缓存 |
+| SMTP 投递 | `smtp.rs` | ✅ | lettre + STARTTLS + 显式 XOAUTH2 + 单收件人 |
+| API | `api.rs` | ✅ 部分 | health / senders / import / verify / patch / test-send |
+| GUI | `ui/`（React + shadcn） | ✅ 骨架 | 账号页、编辑、测试发信；其余页面待建 |
 | Producer | `campaign.rs`（待建） | ⬜ | 入队时渲染快照（§16.2） |
 | Scheduler | `scheduler.rs`（待建） | ⬜ | 单 worker 循环 |
-| AccountPool | `pool.rs`（待建） | ⬜ | 配额、冷却、状态机、token 缓存 |
-| Sender | `smtp.rs`（待建） | ⬜ | STARTTLS + XOAUTH2 + 单收件人投递 |
+| AccountPool | `pool.rs`（待建） | 🟡 部分 | 配额/冷却/状态机已在 `db.rs`；选号循环待建 |
 | Verifier | `imap.rs`（待建，可选） | ⬜ | 查 `Sent`、识别退信 |
 
 ### 2.1 状态与持久化
 
-- **进程内缓存**：access_token（email+scope → token, expires_at）、当前任务 stop 标志。
-- **落盘唯一事实**：`senders`、`recipients`、`templates`、`campaigns`、`jobs`、`events`。
+- **进程内缓存**：access_token（sender_id → token, expires_at），提前 5 分钟刷新；发送时代码只从 `tokens.rs` 取 token。
+- **落盘唯一事实**：`senders`、`recipients`、`templates`、`campaigns`、`jobs`、`events`；`app_meta` 只存跨日重置日期。
 - **refresh_token 回写**：发送前后任何一次换票，只要返回新值就立即更新 `senders.refresh_token`，并与内存缓存同步（R10）。
 - **单写者**：SQLite 只开一个写连接 / 一个写任务，避免 `database is locked`；读连接可并发（WAL）。
 - **当前实现**：每个请求短连接，`busy_timeout=5s`；后续接入队列时改为单写线程 + 通道。
+- **状态维护**：启动和每次 `GET /senders` 时执行 `maintenance()`：跨日清零 `sent_today`、`warming` 满 7 天升 `ready`（配额 8）、`throttled` 满 24h 回 `ready`。
 
 ### 2.2 数据与凭据路径
 
@@ -64,24 +65,34 @@
 凭据文件已在 `run/outlook-mailboxes.txt`（50 行，gitignore），源文件仍保留在
 `workbuddy-proto-20261113/run/outlook-mailboxes.txt`，不要提交任何一份。
 
-### 2.4 账号池现状（2026-12-05 实测）
+### 2.3 账号池现状（2026-12-05 实测）
 
 - 导入 50 个 `@hotmail.com`，同一 `clientId`。
 - 换票探活 **49/50 成功**；`sender001@hotmail.com`（id=1）返回
   `AADSTS70000: User account is found to be in service abuse mode`，按 R8 自动标记 `dead`。
 - 成功换票的账号会把微软轮换后的 `refresh_token` 立即写回数据库（R10）。
 - 重新导入同一份文件时全部 `skipped`，不会用旧 token 覆盖新 token。
+- **SMTP 实测**：`sender002@hotmail.com`（id=2）向自己发 2 封，均返回 250 并拿到
+  `Message-ID`；账号状态 `cold → warming`，`sent_today = 2`。第二封用 UTF-8 JSON 传入
+  「邮件助理」+ 中文主题，验证 RFC 2047 编码链路。
+- 注意：lettre 默认只启用 `PLAIN/LOGIN`，必须在 `smtp.rs` 显式 `authentication([Xoauth2])`，
+  否则会报「No compatible authentication mechanism」。
 
-### 2.3 已实现端点（v0.1 骨架）
+### 2.4 已实现端点（v0.2）
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET` | `/api/mailer/health` | 版本、账号数、数据/凭据路径、端口 |
 | `GET` | `/api/mailer/senders` | 账号列表（token 只返回 bool） |
 | `POST` | `/api/mailer/senders/import` | `{path?, text?, replace?}`，默认不覆盖 token |
+| `PATCH` | `/api/mailer/senders/{id}` | `{display_name?, day_quota?, enabled?}` |
 | `POST` | `/api/mailer/senders/{id}/verify` | 真实换票探活，轮换 token 立即落盘 |
+| `POST` | `/api/mailer/senders/{id}/test-send` | **规范外调试端点**：单封真实发信，计入配额与状态 |
 
-UI 侧目前只有「发件账号」页；收件人/模板/群发/日志为占位导航。
+`test-send` 请求体：`{to, subject, text, html?, display_name?}`。`text` 始终必填；`html` 存在时
+邮件为 `multipart/alternative`（§16.1）。返回 `{ok, message_id, warnings}`，业务失败也返回 200。
+
+UI 侧目前只有「发件账号」页（导入、编辑、验证、测试发信）；收件人/模板/群发/日志为占位导航。
 
 ## 3. 关键流程
 
@@ -94,6 +105,8 @@ UI 侧目前只有「发件账号」页；收件人/模板/群发/日志为占�
 5. SMTP STARTTLS → EHLO ×2 → `AUTH XOAUTH2` → 235 后投递。
 6. 按结果落库：`sent` / `throttled`（账号冷却 24h）/ `failed`（550）/ 重试（transient，指数退避，最多 3 次）。
 7. 写 `events`；更新 `campaigns.sent/failed`；更新 `recipients`。
+
+> v0.2 已实现第 3–6 步的单封路径（`test-send`），但第 1–2 步的队列与选号仍在 `scheduler.rs` / `pool.rs`。
 
 ### 3.2 断点续跑
 

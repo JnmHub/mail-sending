@@ -5,9 +5,10 @@
 - **协议层**：微软个人账号 OAuth2 换票 → SMTP XOAUTH2 投递 → IMAP 核对
 - **产品层**：发件账号池 × 收件人 × 模板 × 配额 → 单收件人队列 → 实时进度
 
-> **当前状态：v0.1 骨架可运行。**
-> 已完成：Tauri 窗口、SQLite schema、账号导入（50 个）、换票探活（49/50 通过）、shadcn/ui 账号页。
-> 未完成：SMTP 发信、队列/调度、模板、收件人、群发向导、SSE 进度。
+> **当前状态：v0.2 单封发信链路可运行。**
+> 已完成：Tauri 窗口、SQLite schema、账号导入（50 个）、换票探活（49/50 通过）、
+> SMTP XOAUTH2 单封投递（真实 250）、账号编辑、shadcn/ui 账号页与测试发信。
+> 未完成：队列/调度、收件人、模板、群发向导、SSE 进度、IMAP 核对。
 
 ## 技术栈
 
@@ -65,14 +66,16 @@ npm run desktop:build -- --no-bundle
 
 ```
 src-tauri/          Rust 后端 + Tauri 宿主
-  src/api.rs        REST：health / senders / import / verify
-  src/db.rs         SQLite schema 与查询
+  src/api.rs        REST：health / senders / import / patch / verify / test-send
+  src/smtp.rs       SMTP STARTTLS + XOAUTH2 + MIME 构造
+  src/tokens.rs     access_token 缓存（提前 5 分钟刷新）
+  src/db.rs         SQLite schema、配额/冷却、跨日重置
   src/oauth.rs      微软 consumers 换票
   src/credentials.rs 凭据文件解析
-  migrations/001_init.sql
+  migrations/       001 schema、002 app_meta
 ui/                 React + Vite + shadcn/ui
   src/App.tsx       账号页
-  src/components/   侧边栏、导入弹窗、账号表格、shadcn 组件
+  src/components/   侧边栏、导入/编辑/发信弹窗、账号表格、shadcn 组件
 docs/               规范与实现文档
 run/                本地凭据（gitignore，勿提交）
 ```
@@ -101,7 +104,8 @@ run/                本地凭据（gitignore，勿提交）
 - [x] 确定 GUI 框架（Tauri v2）
 - [x] 项目脚手架（Tauri + axum + React/shadcn）
 - [x] SQLite schema、账号导入、换票探活
-- [ ] SMTP 投递（lettre + XOAUTH2）
-- [ ] 账号池 / 队列 / 限流冷却
-- [ ] 模板与群发向导
+- [x] SMTP 单封投递（lettre + XOAUTH2 + 中文编码）
+- [x] 配额/冷却/跨日重置与 token 缓存
+- [ ] 账号池选号 / 队列 / 群发调度
+- [ ] 收件人、模板与群发向导
 - [ ] 按 [验收清单](docs/acceptance.md) 完整验收

@@ -23,31 +23,31 @@
 
 ### B1. 单账号（§10.1）
 
-- [ ] 换票成功，`access_token` 长度 > 1000
-- [ ] SMTP `AUTH` 返回 `235`
-- [ ] 投递返回 250 且无被拒收件人
-- [ ] IMAP `Sent` 能查到，`From` / `To` / `Subject` 正确
-- [ ] 中文主题不乱码（base64 编码正确）
+- [ ] 换票成功，`access_token` 长度 > 1000（未单独打印长度；换票成功已由 SMTP AUTH 反证）
+- [x] SMTP `AUTH` 返回 `235`（lettre 未暴露 235；投递成功说明认证通过）
+- [x] 投递返回 250 且无被拒收件人（id=2 向自己发 2 封，均 250）
+- [ ] IMAP `Sent` 能查到，`From` / `To` / `Subject` 正确（尚未接 IMAP）
+- [ ] 中文主题不乱码（已按 RFC 2047 编码并有单测，待收件箱人工确认）
 
 ### B2. 内容（§10.2）
 
-- [ ] 主题不含「测试」「test」
-- [ ] `From` 有显示名，不是裸地址
-- [ ] 显式 `Date` + `Message-ID`
-- [ ] 纯文本 `charset=utf-8`
-- [ ] 收件人在 `To`，`CC`/`BCC` 为空
+- [x] 主题不含「测试」「test」（测试邮件主题为「邮件通道检查 2026-12-05」）
+- [x] `From` 有显示名，不是裸地址（`邮件助理 <sender002@hotmail.com>`）
+- [x] 显式 `Date` + `Message-ID`（单测断言，返回 `<uuid@hotmail.com>`）
+- [x] 纯文本 `charset=utf-8`（单测断言 `ContentType::TEXT_PLAIN`）
+- [x] 收件人在 `To`，`CC`/`BCC` 为空（单测断言无这两个头）
 
 ### B3. 池化（§10.3）
 
-- [ ] 连发 10 封自动切换账号
-- [ ] `554` 账号进冷却，24h 内不再被选中
-- [ ] `invalid_grant` 账号标记 `dead`
-- [ ] 每日 0 点 `sent_today` 归零
-- [ ] `refresh_token` 轮换后落盘
+- [ ] 连发 10 封自动切换账号（需 scheduler/pool）
+- [ ] `554` 账号进冷却，24h 内不再被选中（逻辑已实现，未触发真实 554）
+- [x] `invalid_grant` 账号标记 `dead`（#1 实测 `AADSTS70000` 后置 `dead`）
+- [x] 每日 0 点 `sent_today` 归零（`reset_daily` 单测，按本地日期）
+- [x] `refresh_token` 轮换后落盘（49 个账号换票 + 单测）
 
 ### B4. 收件方人工确认（§10.4）
 
-- [ ] 收件箱可见，显示名正确
+- [ ] 收件箱可见，显示名正确（已向 id=2 自己发 2 封，待人工打开邮箱确认）
 - [ ] 正文完整，链接可点
 - [ ] 回复能回到发件邮箱
 
@@ -60,14 +60,14 @@
 | 3 | 收件人导入 + 去重 | 重复地址只留一个 | [ ] |
 | 4 | 模板 CRUD + 复制 | 复制出 `X 副本`、`X 副本 2` | [ ] |
 | 5 | 模板预览（iframe sandbox） | 带 `<script>` 的内容不执行 | [ ] |
-| 6 | 发送前检查 | 主题含「测试」弹警告 | [ ] |
+| 6 | 发送前检查 | 主题含「测试」弹警告 | 🟡 响应内返回 warnings；尚未发送前拦截 |
 | 7 | 容量预估接口 | 120 收件人 / 2 账号 / 4 封 → 15 天 | [ ] |
 | 8 | 队列生成 | 每个 job 只有 1 个收件人 | [ ] |
-| 9 | 发送循环 | 按配额轮转，`To` 只有一个地址 | [ ] |
-| 10 | 限流处理 | 触发 `554` 的账号 24h 不再被选 | [ ] |
+| 9 | 发送循环 | 按配额轮转，`To` 只有一个地址 | 🟡 单封 `test-send` 已通；无队列轮转 |
+| 10 | 限流处理 | 触发 `554` 的账号 24h 不再被选 | 🟡 状态/冷却已实现，选号待建 |
 | 11 | 断点续跑 | 杀掉进程重启，不重复发 | [ ] |
 | 12 | 实时进度（SSE） | 界面数字实时跳 | [ ] |
-| 13 | HTML 模式 | 同时带 `text/plain` 降级 | [ ] |
+| 13 | HTML 模式 | 同时带 `text/plain` 降级 | [x] 后端 `multipart/alternative` + 单测；模板页未接 |
 | 14 | 退信识别 | 主题含 `Undeliverable` 自动标 `bounced` | [ ] |
 
 ## D. 业务不变量测试（对应 §15 R1–R11）
@@ -75,29 +75,32 @@
 | 规则 | 测试方式 | 状态 |
 |---|---|---|
 | R1 一封一个收件人 | 生成队列后断言 `to_email` 无逗号；SQLite `CHECK` 直插多地址应失败 | [x] 单测覆盖 |
-| R2 CC/BCC 为空 | 解析发出的 MIME，断言无这两个头 | [ ] |
-| R3 From == 登录账号 | 用 `+alias` 发信应 550；正常发信 `From` 地址等于账号 | [ ] |
-| R4 日配额 | 超过 `day_quota` 后不再被选中 | [ ] |
+| R2 CC/BCC 为空 | 解析发出的 MIME，断言无这两个头 | [x] 单测覆盖 |
+| R3 From == 登录账号 | 用 `+alias` 发信应 550；正常发信 `From` 地址等于账号 | [x] 代码拒绝 `+` 别名；单测覆盖 |
+| R4 日配额 | 超过 `day_quota` 后不再被选中 | 🟡 `test-send` 已拦截超配额；选号待建 |
 | R5 任务配额 | `per_sender_cap` 生效，且与 R4 取 `min` | [ ] |
 | R6 同账号间隔 | 两次发送间隔 ≥ `gap_seconds` | [ ] |
-| R7 554 冷却 24h | 模拟 `554`，断言 `last_throttled_at` 与跳过逻辑 | [ ] |
-| R8 invalid_grant 移除 | 模拟错误，断言 `dead` 且不再被选中 | 接口已实现，未单测 |
+| R7 554 冷却 24h | 模拟 `554`，断言 `last_throttled_at` 与跳过逻辑 | 🟡 落库与 24h 恢复已实现，选号待建 |
+| R8 invalid_grant 移除 | 模拟错误，断言 `dead` 且不再被选中 | [x] 实测 #1 → `dead`；发送前拦截 |
 | R9 N 天去重 | 刚发过的收件人不进入新队列 | [ ] |
 | R10 refresh_token 回写 | 模拟轮换，断言数据库已更新 | [x] 单测覆盖 |
-| R11 跨日重置 | 伪造日期，断言 `sent_today = 0` | [ ] |
+| R11 跨日重置 | 伪造日期，断言 `sent_today = 0` | [x] `reset_daily` 单测 |
 
-## E. 代码骨架验收（v0.1）
+## E. 代码骨架验收（v0.2）
 
 | 检查 | 命令 | 状态 |
 |---|---|---|
 | 前端类型检查 + 构建 | `cd ui && npm run build` | [x] 通过 |
-| Rust 单元测试 | `cd src-tauri && cargo test` | [x] 7 passed |
-| 无头 API | `MAILER_NO_WINDOW=1 cargo run` 后 `curl /api/mailer/health` | [x] 通过（端口 17399） |
+| Rust 单元测试 | `cd src-tauri && cargo test` | [x] 16 passed |
+| 无头 API | `MAILER_NO_WINDOW=1 cargo run` 后 `curl /api/mailer/health` | [x] 通过（端口 17396） |
 | 导入 50 个账号 | 前端「导入账号」或 POST `/senders/import` | [x] 新增 50、重复导入 50 条全部跳过 |
 | 单个账号换票 | POST `/senders/{id}/verify` | [x] 49/50 通过；#1 AADSTS70000 |
+| 账号编辑 | PATCH `/senders/2` | [x] 显示名「邮件助理」、配额 4、启用 |
+| SMTP 单封发信 | POST `/senders/2/test-send` | [x] 2 封 250，返回 Message-ID；`cold → warming` |
 | Tauri 窗口 | `cargo run` | [x] 1280×820，shadcn 界面渲染正常 |
 | 生产构建 | `npm run desktop:build -- --no-bundle` | [x] 嵌入 `ui/dist`，`custom-protocol` 生效 |
 | 生产运行 + CORS | 启动 release 后页面 fetch `/health` | [x] `tauri.localhost` → 127.0.0.1:17321 成功 |
+| 发信弹窗 | 浏览器实测 | [x] 编辑、测试发信对话框渲染与预填正常 |
 
 ## F. 验收记录
 
@@ -110,4 +113,7 @@
 | 2026-12-05 | Tauri 窗口 | 通过 | 真实窗口 1280×820 @1.25，账号表 50 行、4 张统计卡、侧栏无溢出 |
 | 2026-12-05 | 生产构建 + 运行 | 通过 | `desktop:build --no-bundle` 29.5s；页面 origin `http://tauri.localhost`，`fetch` 本地 API 返回 200（CORS 生效） |
 | 2026-12-05 | 生产空状态 | 通过 | 新数据目录下 0 账号，空状态卡片与「导入账号」按钮正常 |
+| 2026-12-05 | SMTP 实测 | 250 ×2 | id=2 发给自己；Message-ID `<f7e2ce42-…@hotmail.com>`；`sent_today=2`、`warming` |
+| 2026-12-05 | 中文编码 | 通过 | 单元测试断言 `=?utf-8?`；第二次真实发送使用 UTF-8 JSON（显示名「邮件助理」+ 中文主题） |
+| 2026-12-05 | 编辑/发信弹窗 | 通过 | 浏览器实测预填：收件人=账号自己、显示名、主题、正文 |
 

@@ -90,3 +90,6 @@
 - 前端技术栈已按需求方要求定为 **React + Vite + Tailwind + shadcn/ui**，所有控件必须用 shadcn 组件。
 - 数据库路径与规范不同（`%APPDATA%\mail-sending\mailer.db`），原因见 [architecture.md §2.2](architecture.md#22-数据与凭据路径)。
 - 导入默认**不覆盖**已有 `refresh_token`，避免把轮换后的新 token 用旧文件覆盖（R10）；需要覆盖时显式勾选。
+- v0.2 已接 SMTP：lettre 必须显式 `Mechanism::Xoauth2`；`554 + OutboundSpamException` 落 24h 冷却。
+- `POST /senders/{id}/test-send` 是**规范外调试端点**，会真实发信并计入配额，后续由 campaign 复用同一 `smtp::send`。
+- 中文主题/显示名按 RFC 2047 编码，单元测试已断言；收件箱人工确认（B4）仍待做。

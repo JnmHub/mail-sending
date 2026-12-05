@@ -25,6 +25,7 @@ export interface Sender {
   last_sent_at: number
   last_throttled_at: number
   cooldown_remaining: number
+  enabled: boolean
 }
 
 export interface Health {
@@ -56,6 +57,30 @@ export interface VerifyResult {
   email?: string
   expires_in?: number
   scope?: string
+  error?: string
+  detail?: string
+}
+
+export interface SenderPatch {
+  display_name?: string
+  day_quota?: number
+  enabled?: boolean
+}
+
+export interface TestSendInput {
+  to: string
+  subject: string
+  text: string
+  html?: string
+  display_name?: string
+}
+
+export interface TestSendResult {
+  ok: boolean
+  message_id?: string
+  warnings?: string[]
+  sent_today?: number
+  day_quota?: number
   error?: string
   detail?: string
 }
@@ -93,4 +118,14 @@ export const api = {
     }),
   verifySender: (id: number) =>
     request<VerifyResult>(`/senders/${id}/verify`, { method: "POST" }),
+  patchSender: (id: number, patch: SenderPatch) =>
+    request<Sender>(`/senders/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  testSend: (id: number, input: TestSendInput) =>
+    request<TestSendResult>(`/senders/${id}/test-send`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
 }

@@ -26,6 +26,7 @@ pub struct SenderDto {
     pub last_throttled_at: f64,
     /// 冷却剩余秒数（0 表示未冷却）
     pub cooldown_remaining: i64,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -60,19 +61,81 @@ impl Db {
         let conn = Connection::open(&self.path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let mut version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version < 1 {
             conn.execute_batch(include_str!("../migrations/001_init.sql"))?;
             conn.execute_batch("PRAGMA user_version = 1;")?;
+            version = 1;
         }
+        if version < 2 {
+            conn.execute_batch(include_str!("../migrations/002_meta.sql"))?;
+            conn.execute_batch("PRAGMA user_version = 2;")?;
+        }
+        drop(conn);
+        self.maintenance()?;
         Ok(())
     }
 
+    /// 启动/刷新时做一次轻量维护：
+    /// - 跨日把 `sent_today` 归零（R11）
+    /// - `warming` 满 7 天升 `ready`，日配额 8
+    /// - `throttled` 满 24h 回到 `ready`
+    pub fn maintenance(&self) -> anyhow::Result<()> {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        self.reset_daily(&today)?;
+
+        let conn = self.open()?;
+        let now = now();
+        conn.execute(
+            "UPDATE senders
+             SET state = 'ready', day_quota = 8
+             WHERE state = 'warming'
+               AND warmup_started_at > 0
+               AND warmup_started_at <= ?1",
+            [now - 7.0 * 86_400.0],
+        )?;
+        conn.execute(
+            "UPDATE senders
+             SET state = 'ready'
+             WHERE state = 'throttled'
+               AND last_throttled_at > 0
+               AND last_throttled_at <= ?1",
+            [now - 86_400.0],
+        )?;
+        Ok(())
+    }
+
+    /// 用显式日期做配额重置，方便测试；返回是否真的重置了。
+    pub fn reset_daily(&self, date: &str) -> anyhow::Result<bool> {
+        let mut conn = self.open()?;
+        let last: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = 'quota_date'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if last.as_deref() == Some(date) {
+            return Ok(false);
+        }
+
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE senders SET sent_today = 0", [])?;
+        tx.execute(
+            "INSERT INTO app_meta(key, value) VALUES('quota_date', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [date],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn list_senders(&self) -> anyhow::Result<Vec<SenderDto>> {
+        self.maintenance()?;
         let conn = self.open()?;
         let mut stmt = conn.prepare(
             "SELECT id, email, display_name, state, day_quota, sent_today, total_sent,
-                    (refresh_token <> '') AS has_token, last_error, last_sent_at, last_throttled_at
+                    (refresh_token <> '') AS has_token, last_error, last_sent_at, last_throttled_at, enabled
              FROM senders ORDER BY id",
         )?;
         let now = now();
@@ -96,9 +159,47 @@ impl Db {
                 last_sent_at: row.get(9)?,
                 last_throttled_at,
                 cooldown_remaining: cooldown,
+                enabled: row.get::<_, i64>(11)? != 0,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn sender(&self, id: i64) -> anyhow::Result<Option<SenderDto>> {
+        let conn = self.open()?;
+        let now = now();
+        let row = conn
+            .query_row(
+                "SELECT id, email, display_name, state, day_quota, sent_today, total_sent,
+                        (refresh_token <> '') AS has_token, last_error, last_sent_at, last_throttled_at, enabled
+                 FROM senders WHERE id = ?1",
+                [id],
+                |row| {
+                    let last_throttled_at: f64 = row.get(10)?;
+                    let cooldown = if last_throttled_at > 0.0 {
+                        (86_400.0 - (now - last_throttled_at)).max(0.0) as i64
+                    } else {
+                        0
+                    };
+                    Ok(SenderDto {
+                        id: row.get(0)?,
+                        email: row.get(1)?,
+                        display_name: row.get(2)?,
+                        state: row.get(3)?,
+                        day_quota: row.get(4)?,
+                        sent_today: row.get(5)?,
+                        total_sent: row.get(6)?,
+                        has_token: row.get::<_, i64>(7)? != 0,
+                        last_error: row.get(8)?,
+                        last_sent_at: row.get(9)?,
+                        last_throttled_at,
+                        cooldown_remaining: cooldown,
+                        enabled: row.get::<_, i64>(11)? != 0,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
     }
 
     pub fn import_credentials(
@@ -214,6 +315,97 @@ impl Db {
         Ok(())
     }
 
+    pub fn patch_sender(
+        &self,
+        id: i64,
+        display_name: Option<&str>,
+        day_quota: Option<i64>,
+        enabled: Option<bool>,
+    ) -> anyhow::Result<bool> {
+        let conn = self.open()?;
+        let changed = conn.execute(
+            "UPDATE senders
+             SET display_name = COALESCE(?2, display_name),
+                 day_quota    = COALESCE(?3, day_quota),
+                 enabled      = COALESCE(?4, enabled)
+             WHERE id = ?1",
+            params![id, display_name, day_quota, enabled],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn record_send_ok(&self, id: i64, at: f64) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE senders
+             SET sent_today = sent_today + 1,
+                 total_sent = total_sent + 1,
+                 last_sent_at = ?2,
+                 fail_count = 0,
+                 last_error = '',
+                 warmup_started_at = CASE
+                     WHEN state = 'cold' AND warmup_started_at = 0 THEN ?2
+                     ELSE warmup_started_at
+                 END,
+                 state = CASE WHEN state = 'cold' THEN 'warming' ELSE state END
+             WHERE id = ?1",
+            params![id, at],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_send_throttled(&self, id: i64, at: f64, detail: &str) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE senders
+             SET state = 'throttled',
+                 last_throttled_at = ?2,
+                 last_error = ?3,
+                 fail_count = fail_count + 1
+             WHERE id = ?1",
+            params![id, at, detail],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_send_dead(&self, id: i64, detail: &str) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE senders
+             SET state = 'dead', last_error = ?2, fail_count = fail_count + 1
+             WHERE id = ?1",
+            params![id, detail],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_send_fail(&self, id: i64, detail: &str) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE senders
+             SET last_error = ?2, fail_count = fail_count + 1
+             WHERE id = ?1",
+            params![id, detail],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_event(
+        &self,
+        sender_id: Option<i64>,
+        level: &str,
+        action: &str,
+        detail: &str,
+    ) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "INSERT INTO events (job_id, sender_id, at, level, action, detail)
+             VALUES (NULL, ?1, ?2, ?3, ?4, ?5)",
+            params![sender_id, now(), level, action, detail],
+        )?;
+        Ok(())
+    }
+
     pub fn count_senders(&self) -> anyhow::Result<i64> {
         let conn = self.open()?;
         Ok(conn.query_row("SELECT COUNT(*) FROM senders", [], |row| row.get(0))?)
@@ -302,5 +494,80 @@ mod tests {
         assert_eq!(stats.updated, 1);
         let (_, _, token) = db.sender_secret(1).unwrap().unwrap();
         assert_eq!(token, "old");
+    }
+
+    #[test]
+    fn daily_reset_runs_once_per_date() {
+        let (_dir, db) = temp_db();
+        let conn = db.open().unwrap();
+        conn.execute(
+            "INSERT INTO senders (email, client_id, refresh_token, sent_today, created_at)
+             VALUES ('a@hotmail.com', 'c', 't', 5, 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(db.reset_daily("2099-01-01").unwrap());
+        assert_eq!(db.sender(1).unwrap().unwrap().sent_today, 0);
+
+        let conn = db.open().unwrap();
+        conn.execute("UPDATE senders SET sent_today = 3", []).unwrap();
+        drop(conn);
+        // 同一天不应重复清零
+        assert!(!db.reset_daily("2099-01-01").unwrap());
+        assert_eq!(db.sender(1).unwrap().unwrap().sent_today, 3);
+
+        assert!(db.reset_daily("2099-01-02").unwrap());
+        assert_eq!(db.sender(1).unwrap().unwrap().sent_today, 0);
+    }
+
+    #[test]
+    fn send_ok_moves_cold_to_warming_and_counts() {
+        let (_dir, db) = temp_db();
+        let conn = db.open().unwrap();
+        conn.execute(
+            "INSERT INTO senders (email, client_id, refresh_token, created_at)
+             VALUES ('a@hotmail.com', 'c', 't', 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        db.record_send_ok(1, 1_000.0).unwrap();
+        let sender = db.sender(1).unwrap().unwrap();
+        assert_eq!(sender.state, "warming");
+        assert_eq!(sender.sent_today, 1);
+        assert_eq!(sender.total_sent, 1);
+        assert_eq!(sender.last_sent_at, 1_000.0);
+        assert!(sender.last_error.is_empty());
+    }
+
+    #[test]
+    fn maintenance_promotes_warm_and_expires_cooldown() {
+        let (_dir, db) = temp_db();
+        let now = now();
+        let conn = db.open().unwrap();
+        conn.execute(
+            "INSERT INTO senders (email, client_id, refresh_token, state, warmup_started_at, created_at)
+             VALUES ('warm@hotmail.com', 'c', 't', 'warming', ?1, 1)",
+            [now - 8.0 * 86_400.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO senders (email, client_id, refresh_token, state, last_throttled_at, created_at)
+             VALUES ('cool@hotmail.com', 'c', 't', 'throttled', ?1, 1)",
+            [now - 25.0 * 3600.0],
+        )
+        .unwrap();
+        drop(conn);
+
+        db.maintenance().unwrap();
+        let warm = db.sender(1).unwrap().unwrap();
+        assert_eq!(warm.state, "ready");
+        assert_eq!(warm.day_quota, 8);
+        let cool = db.sender(2).unwrap().unwrap();
+        assert_eq!(cool.state, "ready");
+        assert_eq!(cool.cooldown_remaining, 0);
     }
 }

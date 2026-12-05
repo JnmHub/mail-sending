@@ -3,6 +3,8 @@ pub mod config;
 pub mod credentials;
 pub mod db;
 pub mod oauth;
+pub mod smtp;
+pub mod tokens;
 
 use tracing_subscriber::EnvFilter;
 
