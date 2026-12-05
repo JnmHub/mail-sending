@@ -1,0 +1,39 @@
+[package]
+name = "mail-sending"
+version = "0.1.0"
+description = "Outlook / Hotmail 邮箱池群发器"
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "mail_sending_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "mail-sending"
+path = "src/main.rs"
+
+[features]
+# 生产构建启用：嵌入 ui/dist，改用 tauri://localhost 而不是 devUrl。
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+dirs = "5"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"

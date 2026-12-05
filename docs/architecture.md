@@ -1,42 +1,46 @@
-# 架构草稿
+# 架构
 
-> 状态：**草稿，未定稿**。依赖 [ADR-0001](decisions/0001-rust-gui-stack.md) 的选型结论。
-> 本文件只定「模块边界与数据流」，不锁实现细节；规范原文见 [spec/](spec/)。
+> 状态：**已定稿（v0.1 骨架已落地）**，选型见 [ADR-0001](decisions/0001-rust-gui-stack.md)。
+> 本文件定「模块边界与数据流」；规范原文见 [spec/](spec/)，实现细节以代码为准。
 
 ## 1. 总体形态
 
-本地单机工具：一个 Rust 进程 + 一个 WebView 前端 + 一个 SQLite 文件。
+本地单机工具：一个 Rust 进程（Tauri 宿主 + axum API）+ 一个 React/WebView 前端 + 一个 SQLite 文件。
 
 ```
-┌──────────────────────────────────────────────────────────┐
-│ 前端（HTML/CSS/JS，运行在 WebView2 / 浏览器）              │
-│  发件账号 · 收件人 · 模板 · 群发向导 · 发送日志            │
-└───────────────┬──────────────────────────────────────────┘
-                │ 方案 A：本地 HTTP（REST + SSE，规范 §18）
-                │ 方案 B：Tauri IPC + 事件
-┌───────────────▼──────────────────────────────────────────┐
-│ Rust 核心                                                 │
-│  调度 / 账号池 / 换票 / SMTP / IMAP / 模板渲染 / 校验      │
-└───────────────┬──────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────┐
+│ 前端：React 19 + Vite + Tailwind v4 + shadcn/ui             │
+│  发件账号 · 收件人 · 模板 · 群发向导 · 发送日志              │
+└───────────────┬────────────────────────────────────────────┘
+                │ 本地 HTTP（REST，规范 §18）；Vite 开发期走 /api 代理
+┌───────────────▼────────────────────────────────────────────┐
+│ Rust 核心（axum 127.0.0.1:17321）                           │
+│  config · db · credentials · oauth · smtp · pool · api      │
+└───────────────┬────────────────────────────────────────────┘
                 │ rusqlite（WAL，单写多读）
-         data/mailer.db
+      %APPDATA%\mail-sending\mailer.db
 ```
 
-**待决**：方案 A 还是 B，见 [open-questions.md](open-questions.md) Q3。
-倾向 A：规范 §18 已经是 REST + SSE 契约，前端可脱离 GUI 在浏览器里调试，后端也可无头跑测试。Tauri 只作为外壳（窗口、托盘、打包）。
+- **通道**：本地 HTTP（不是 Tauri IPC），保留规范 §18 的 REST 契约，前端可脱离 Tauri 在浏览器调试，后端可 `MAILER_NO_WINDOW=1` 无头跑。
+- **Tauri 的职责**：窗口、托盘、打包、进程生命周期；不承载业务逻辑。
+- **CORS**：只放行 `http://tauri.localhost`、`tauri://localhost`、`http://localhost:1420`、`http://127.0.0.1:1420`。
+- **界面约束**：所有控件使用 shadcn/ui 组件，不用原生控件、`alert/confirm/prompt`，不手写组件库。
 
 ## 2. 模块划分（对应规范 §8）
 
-| 规范组件 | 建议模块 | 职责 | 落地要点 |
+| 规范组件 | 模块 | 状态 | 落地要点 |
 |---|---|---|---|
-| Producer | `core::campaign` | 创建任务、渲染模板、生成 jobs | 入队时渲染快照（§16.2） |
-| Queue | `store::jobs` + SQLite | 持久化队列 | `CHECK (to_email NOT LIKE '%,%')`（§14.5） |
-| Scheduler | `core::scheduler` | 选 job、选账号、退避、暂停/终止 | 单 worker 循环，够用且不易并发写坏 |
-| AccountPool | `core::pool` | 配额、冷却、状态机、token 缓存 | 提前 300s 刷新；`sent_today` 跨日归零 |
-| Sender | `core::smtp` | STARTTLS + XOAUTH2 + 单收件人投递 | 区分 554 / 550 / 535（§3.3） |
-| Verifier | `core::imap` | 查 `Sent`、识别退信 | v1 可为可选模块 |
-| API | `api` | §18 的路由与校验 | 统一错误码与 JSON |
-| GUI | `ui/` + 外壳 | §19 的页面 | iframe sandbox 预览（§16.4） |
+| 配置/路径 | `config.rs` | ✅ | 数据目录、端口、凭据解析顺序 |
+| 凭据解析 | `credentials.rs` | ✅ | 4 字段校验、逐行报告 |
+| 持久化 | `db.rs` + `migrations/` | ✅ | schema v1、WAL、`CHECK` |
+| 换票 | `oauth.rs` | ✅ | `consumers` 端点、5 分钟缓存待补 |
+| API | `api.rs` | ✅ 部分 | health / senders / import / verify |
+| GUI | `ui/`（React + shadcn） | ✅ 骨架 | 账号页；其余页面待建 |
+| Producer | `campaign.rs`（待建） | ⬜ | 入队时渲染快照（§16.2） |
+| Scheduler | `scheduler.rs`（待建） | ⬜ | 单 worker 循环 |
+| AccountPool | `pool.rs`（待建） | ⬜ | 配额、冷却、状态机、token 缓存 |
+| Sender | `smtp.rs`（待建） | ⬜ | STARTTLS + XOAUTH2 + 单收件人投递 |
+| Verifier | `imap.rs`（待建，可选） | ⬜ | 查 `Sent`、识别退信 |
 
 ### 2.1 状态与持久化
 
@@ -44,6 +48,40 @@
 - **落盘唯一事实**：`senders`、`recipients`、`templates`、`campaigns`、`jobs`、`events`。
 - **refresh_token 回写**：发送前后任何一次换票，只要返回新值就立即更新 `senders.refresh_token`，并与内存缓存同步（R10）。
 - **单写者**：SQLite 只开一个写连接 / 一个写任务，避免 `database is locked`；读连接可并发（WAL）。
+- **当前实现**：每个请求短连接，`busy_timeout=5s`；后续接入队列时改为单写线程 + 通道。
+
+### 2.2 数据与凭据路径
+
+| 项 | 默认值 | 覆盖方式 |
+|---|---|---|
+| 数据目录 | `%APPDATA%\mail-sending` | `MAILER_DATA_DIR` |
+| 数据库 | `<数据目录>\mailer.db` | 随数据目录 |
+| 凭据文件 | 依次找 `MAILER_CREDENTIALS` → `<数据目录>\outlook-mailboxes.txt` → `./run/outlook-mailboxes.txt` → 仓库 `run/` | `MAILER_CREDENTIALS` |
+| API 端口 | `127.0.0.1:17321` | `MAILER_PORT`（前端需同步 `VITE_API_BASE`） |
+
+规范写的是 `data/mailer.db`；桌面端改用系统数据目录，避免安装到 Program Files 后无写权限。开发期可用 `MAILER_DATA_DIR=./data` 还原规范路径。
+
+凭据文件已在 `run/outlook-mailboxes.txt`（50 行，gitignore），源文件仍保留在
+`workbuddy-proto-20261113/run/outlook-mailboxes.txt`，不要提交任何一份。
+
+### 2.4 账号池现状（2026-12-05 实测）
+
+- 导入 50 个 `@hotmail.com`，同一 `clientId`。
+- 换票探活 **49/50 成功**；`sender001@hotmail.com`（id=1）返回
+  `AADSTS70000: User account is found to be in service abuse mode`，按 R8 自动标记 `dead`。
+- 成功换票的账号会把微软轮换后的 `refresh_token` 立即写回数据库（R10）。
+- 重新导入同一份文件时全部 `skipped`，不会用旧 token 覆盖新 token。
+
+### 2.3 已实现端点（v0.1 骨架）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/api/mailer/health` | 版本、账号数、数据/凭据路径、端口 |
+| `GET` | `/api/mailer/senders` | 账号列表（token 只返回 bool） |
+| `POST` | `/api/mailer/senders/import` | `{path?, text?, replace?}`，默认不覆盖 token |
+| `POST` | `/api/mailer/senders/{id}/verify` | 真实换票探活，轮换 token 立即落盘 |
+
+UI 侧目前只有「发件账号」页；收件人/模板/群发/日志为占位导航。
 
 ## 3. 关键流程
 
@@ -59,27 +97,27 @@
 
 ### 3.2 断点续跑
 
-- 重启后把所有 `sending` 的 job 退回 `queued`（§17.4），但要注意：**结果未知的 job 可能已发出**，是否自动重发需产品决策（见 open-questions Q6）。
+- 重启后把所有 `sending` 的 job 退回 `queued`（§17.4），但要注意：**结果未知的 job 可能已发出**，是否自动重发需产品决策（见 open-questions Q5）。
 - `sent` 的收件人不再进入新队列。
 
-## 4. 技术选型候选（未定）
+## 4. 技术选型
 
-| 需求 | 首选 | 备选 | 备注 |
+| 需求 | 选型 | 状态 | 备注 |
 |---|---|---|---|
-| GUI 外壳 | Tauri v2 | Dioxus Desktop / wry | 见 ADR-0001 |
-| 异步运行时 | tokio | async-std | Tauri 本身依赖 tokio 生态 |
-| HTTP（换票） | reqwest | ureq | 需 TLS；Windows 可走系统证书 |
-| SMTP | lettre | 手写 SMTP 状态机 | 待验证 XOAUTH2 + 587 STARTTLS |
-| IMAP | imap（同步） | async-imap | 仅核对用，可放独立线程 |
-| SQLite | rusqlite（bundled） | sqlx | bundled 免装 SQLite |
-| 本地 API | axum | actix-web / tiny_http | axum 的 SSE 支持好 |
-| 序列化 | serde / serde_json | — | |
-| 时间 | chrono | time | 日配额按本地时区重置 |
-| 日志 | tracing + tracing-subscriber | log | 同时写 `events` 表 |
-| 凭据保护 | keyring（系统凭据库） | 明文 SQLite（规范默认） | 见 Q5 |
-| HTML→纯文本 | html2text | 手写简易转换 | §16.1 要求 HTML 必带 text 降级 |
-
-> 表中「首选」未经编译验证，标注为候选，不要当成已定结论。
+| GUI 外壳 | Tauri v2 | ✅ | WebView2 158.x 已安装 |
+| 前端框架 | React 19 + TypeScript 7 | ✅ | Vite 8 |
+| 组件/样式 | shadcn/ui（radix-nova）+ Tailwind CSS v4 | ✅ | 丑控件一律用 shadcn |
+| 异步运行时 | tokio | ✅ | 多线程 runtime |
+| HTTP（换票） | reqwest（rustls） | ✅ | 30s 超时 |
+| SQLite | rusqlite（bundled） | ✅ | WAL + busy_timeout |
+| 本地 API | axum 0.8 + tower-http(cors) | ✅ | 127.0.0.1:17321 |
+| 序列化 | serde / serde_json | ✅ | |
+| 日志 | tracing + tracing-subscriber | ✅ | `RUST_LOG` 控制 |
+| SMTP | lettre | ⬜ | 待验证 XOAUTH2 + 587 STARTTLS |
+| IMAP | imap（同步） | ⬜ | 仅核对用 |
+| 时间 | chrono / time | ⬜ | 日配额按本地时区重置 |
+| 凭据保护 | keyring（系统凭据库） | ⬜ | 当前按规范明文存 SQLite，见 Q4 |
+| HTML→纯文本 | html2text | ⬜ | §16.1 要求 HTML 必带 text 降级 |
 
 ## 5. 参考实现的注意事项
 

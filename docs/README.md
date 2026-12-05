@@ -1,7 +1,7 @@
 # 文档索引
 
 > 文档骨架 v0.1 · 2026-12-05
-> 状态：**仅文档，尚未开始实现**。技术栈未最终确定（倾向 Rust + WebView，候选 Tauri）。
+> 状态：**骨架已落地**。技术栈已定：Tauri v2 + axum + React/Vite/Tailwind/shadcn-ui（[ADR-0001](decisions/0001-rust-gui-stack.md)）。
 
 ## 规范原文（权威）
 
@@ -16,10 +16,10 @@
 
 | 文档 | 用途 | 状态 |
 |---|---|---|
-| [architecture.md](architecture.md) | 模块边界、数据流、Rust 技术选型候选 | 草稿 |
-| [decisions/0001-rust-gui-stack.md](decisions/0001-rust-gui-stack.md) | GUI 框架选型（Rust + WebView） | 提议，未决 |
-| [open-questions.md](open-questions.md) | 实现前必须先回答的问题 | 待决策 |
-| [acceptance.md](acceptance.md) | 可勾选的验收清单 | 未开始 |
+| [architecture.md](architecture.md) | 模块边界、数据流、Rust 技术选型 | 已定稿（v0.1） |
+| [decisions/0001-rust-gui-stack.md](decisions/0001-rust-gui-stack.md) | GUI / 前端 / 通道选型 | 已接受 |
+| [open-questions.md](open-questions.md) | 实现前必须先回答的问题 | Q1–Q3 已决 |
+| [acceptance.md](acceptance.md) | 可勾选的验收清单 | 骨架项已完成 |
 
 ## 文档约定
 

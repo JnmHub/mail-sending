@@ -1,0 +1,378 @@
+import { useCallback, useEffect, useMemo, useState } from "react"
+import {
+  ChevronRight,
+  CircleAlert,
+  CircleCheck,
+  Inbox,
+  Plus,
+  RefreshCw,
+  Search,
+  Send,
+  TriangleAlert,
+  Users,
+} from "lucide-react"
+import { toast } from "sonner"
+import { AppSidebar } from "@/components/app-sidebar"
+import { ImportDialog } from "@/components/senders/import-dialog"
+import { SenderTable } from "@/components/senders/sender-table"
+import {
+  Alert,
+  AlertDescription,
+  AlertTitle,
+} from "@/components/ui/alert"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card"
+import { Input } from "@/components/ui/input"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
+import { Separator } from "@/components/ui/separator"
+import {
+  SidebarInset,
+  SidebarProvider,
+  SidebarTrigger,
+} from "@/components/ui/sidebar"
+import { TooltipProvider } from "@/components/ui/tooltip"
+import { api, type Health, type ImportResult, type Sender } from "@/lib/api"
+import { cn } from "@/lib/utils"
+
+type StateFilter = "all" | "available" | "throttled" | "dead"
+
+function isAvailable(sender: Sender) {
+  return (
+    sender.has_token &&
+    sender.state !== "dead" &&
+    sender.state !== "blocked" &&
+    sender.state !== "throttled" &&
+    sender.cooldown_remaining <= 0 &&
+    sender.sent_today < sender.day_quota
+  )
+}
+
+function matchesFilter(sender: Sender, filter: StateFilter) {
+  switch (filter) {
+    case "available":
+      return isAvailable(sender)
+    case "throttled":
+      return sender.state === "throttled" || sender.cooldown_remaining > 0
+    case "dead":
+      return sender.state === "dead" || sender.state === "blocked"
+    default:
+      return true
+  }
+}
+
+function StatCard({
+  label,
+  value,
+  hint,
+  icon: Icon,
+}: {
+  label: string
+  value: number
+  hint: string
+  icon: typeof Users
+}) {
+  return (
+    <Card className="gap-2 py-4">
+      <CardHeader className="px-4">
+        <CardDescription className="flex items-center gap-2">
+          <Icon className="size-3.5" />
+          {label}
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="px-4">
+        <div className="text-2xl font-semibold tabular-nums">{value}</div>
+        <p className="mt-1 text-xs text-muted-foreground">{hint}</p>
+      </CardContent>
+    </Card>
+  )
+}
+
+export default function App() {
+  const [senders, setSenders] = useState<Sender[]>([])
+  const [health, setHealth] = useState<Health | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const [query, setQuery] = useState("")
+  const [filter, setFilter] = useState<StateFilter>("all")
+  const [importOpen, setImportOpen] = useState(false)
+  const [verifying, setVerifying] = useState<Set<number>>(new Set())
+
+  const load = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true)
+    try {
+      const [nextHealth, nextSenders] = await Promise.all([
+        api.health(),
+        api.senders(),
+      ])
+      setHealth(nextHealth)
+      setSenders(nextSenders)
+      setError(null)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  const stats = useMemo(() => {
+    const available = senders.filter(isAvailable).length
+    const sentToday = senders.reduce((sum, item) => sum + item.sent_today, 0)
+    const quota = senders.reduce((sum, item) => sum + item.day_quota, 0)
+    const attention = senders.filter(
+      (item) =>
+        item.state === "dead" ||
+        item.state === "blocked" ||
+        item.state === "throttled" ||
+        item.cooldown_remaining > 0,
+    ).length
+    return { available, sentToday, quota, attention, remaining: Math.max(0, quota - sentToday) }
+  }, [senders])
+
+  const visible = useMemo(() => {
+    const keyword = query.trim().toLowerCase()
+    return senders.filter((sender) => {
+      const hit =
+        !keyword ||
+        sender.email.toLowerCase().includes(keyword) ||
+        sender.display_name.toLowerCase().includes(keyword)
+      return hit && matchesFilter(sender, filter)
+    })
+  }, [senders, query, filter])
+
+  async function handleVerify(sender: Sender) {
+    setVerifying((prev) => new Set(prev).add(sender.id))
+    try {
+      const result = await api.verifySender(sender.id)
+      if (result.ok) {
+        toast.success("换票成功", {
+          description: `${result.email} · token 有效期 ${result.expires_in ?? 3599} 秒`,
+        })
+      } else {
+        toast.error(`换票失败：${result.error ?? "未知错误"}`, {
+          description: result.detail,
+        })
+      }
+      await load(true)
+    } catch (err) {
+      toast.error("验证请求失败", {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setVerifying((prev) => {
+        const next = new Set(prev)
+        next.delete(sender.id)
+        return next
+      })
+    }
+  }
+
+  function handleImported(result: ImportResult) {
+    toast.success("导入完成", {
+      description: `新增 ${result.added}，跳过 ${result.skipped}，覆盖 ${result.updated}`,
+    })
+    void load(true)
+  }
+
+  const online = health?.ok === true
+
+  return (
+    <TooltipProvider>
+      <SidebarProvider>
+        <AppSidebar senderCount={senders.length} />
+        <SidebarInset className="min-w-0">
+          <header className="flex h-14 shrink-0 items-center gap-2 border-b px-4">
+            <SidebarTrigger className="-ml-1" />
+            <Separator orientation="vertical" className="mr-2 h-4" />
+            <div className="flex flex-1 items-center gap-1.5 text-sm">
+              <span className="text-muted-foreground">账号池</span>
+              <ChevronRight className="size-3.5 text-muted-foreground" />
+              <span className="font-medium">发件账号</span>
+            </div>
+            <Badge
+              variant="outline"
+              className="mr-1 gap-1.5 font-normal text-muted-foreground"
+            >
+              <span
+                className={cn(
+                  "size-1.5 rounded-full",
+                  online ? "bg-emerald-500" : "bg-destructive",
+                )}
+              />
+              {online
+                ? `本地服务 :${health?.port ?? 17321}`
+                : "本地服务未连接"}
+            </Badge>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              onClick={() => void load()}
+              disabled={loading}
+              aria-label="刷新"
+            >
+              <RefreshCw className={loading ? "animate-spin" : ""} />
+            </Button>
+            <Button size="sm" onClick={() => setImportOpen(true)}>
+              <Plus />
+              导入账号
+            </Button>
+          </header>
+
+          <div className="flex flex-1 flex-col gap-4 p-4 lg:p-6">
+            {error ? (
+              <Alert variant="destructive">
+                <CircleAlert />
+                <AlertTitle>无法读取本地服务</AlertTitle>
+                <AlertDescription className="flex items-center justify-between gap-4">
+                  <span className="break-all">{error}</span>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void load()}
+                  >
+                    重试
+                  </Button>
+                </AlertDescription>
+              </Alert>
+            ) : null}
+
+            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              <StatCard
+                label="账号总数"
+                value={senders.length}
+                hint={`数据库共 ${health?.senders ?? senders.length} 个发件身份`}
+                icon={Users}
+              />
+              <StatCard
+                label="今日可用"
+                value={stats.available}
+                hint={`今日共可发 ${stats.quota} 封，剩余 ${stats.remaining} 封`}
+                icon={CircleCheck}
+              />
+              <StatCard
+                label="今日已发"
+                value={stats.sentToday}
+                hint="按本地时区在 0 点重置"
+                icon={Send}
+              />
+              <StatCard
+                label="需要处理"
+                value={stats.attention}
+                hint="冷却、失效或需重新授权"
+                icon={TriangleAlert}
+              />
+            </div>
+
+            <Card>
+              <CardHeader>
+                <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                  <div className="space-y-1">
+                    <CardTitle>账号列表</CardTitle>
+                    <CardDescription>
+                      导入、查看配额并单个探活。发信地址只能是账号本身，显示名可固定。
+                    </CardDescription>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                      <Input
+                        value={query}
+                        onChange={(event) => setQuery(event.target.value)}
+                        placeholder="搜索邮箱或显示名"
+                        className="h-8 w-full pl-7 lg:w-56"
+                      />
+                    </div>
+                    <Select
+                      value={filter}
+                      onValueChange={(value) =>
+                        setFilter(value as StateFilter)
+                      }
+                    >
+                      <SelectTrigger size="sm" className="w-32">
+                        <SelectValue placeholder="全部状态" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">全部状态</SelectItem>
+                        <SelectItem value="available">今日可用</SelectItem>
+                        <SelectItem value="throttled">冷却中</SelectItem>
+                        <SelectItem value="dead">失效/阻塞</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+              </CardHeader>
+              <CardContent>
+                {senders.length === 0 && !loading ? (
+                  <div className="flex flex-col items-center justify-center gap-3 rounded-lg border border-dashed py-16 text-center">
+                    <div className="flex size-12 items-center justify-center rounded-full bg-muted">
+                      <Inbox className="size-6 text-muted-foreground" />
+                    </div>
+                    <div className="space-y-1">
+                      <p className="font-medium">还没有发件账号</p>
+                      <p className="text-sm text-muted-foreground">
+                        从
+                        <code className="mx-1 rounded bg-muted px-1 py-0.5 text-xs">
+                          run/outlook-mailboxes.txt
+                        </code>
+                        导入第一批账号。
+                      </p>
+                    </div>
+                    <Button onClick={() => setImportOpen(true)}>
+                      <Plus />
+                      导入账号
+                    </Button>
+                  </div>
+                ) : (
+                  <>
+                    <SenderTable
+                      senders={visible}
+                      loading={loading}
+                      verifying={verifying}
+                      onVerify={(sender) => void handleVerify(sender)}
+                    />
+                    {visible.length === 0 ? (
+                      <p className="py-6 text-center text-sm text-muted-foreground">
+                        没有匹配的账号
+                      </p>
+                    ) : null}
+                  </>
+                )}
+              </CardContent>
+            </Card>
+
+            <p className="text-xs text-muted-foreground">
+              凭据保存在本机：
+              <code className="mx-1 rounded bg-muted px-1 py-0.5">
+                {health?.db_path ?? "…"}
+              </code>
+              。refresh_token 等同邮箱控制权，不要分享或提交到 Git。
+            </p>
+          </div>
+        </SidebarInset>
+
+        <ImportDialog
+          open={importOpen}
+          onOpenChange={setImportOpen}
+          defaultPath={health?.credentials_path ?? ""}
+          onImported={handleImported}
+        />
+      </SidebarProvider>
+    </TooltipProvider>
+  )
+}

@@ -1,41 +1,29 @@
 # 待决问题
 
-> 状态：**实现前必须先回答 P0 项**。每条都给出建议，但需要项目所有者确认。
-> 规范原文没有覆盖的问题记在这里，确认后再回填 `docs/spec/` 或 ADR。
+> 状态：Q1–Q3 已定；Q4–Q7 仍阻塞完整发信链路。每条都给出建议，需要项目所有者确认。
+> 规范没覆盖的问题记在这里，确认后回填 `docs/spec/` 或 ADR。
 
-## P0 · 阻塞实现
+## 已解决
 
-### Q1. GUI 框架选哪个？
+| # | 问题 | 结论 | 记录 |
+|---|---|---|---|
+| Q1 | GUI 框架 | **Tauri v2**（WebView2） | [ADR-0001](decisions/0001-rust-gui-stack.md) |
+| Q2 | 前后端通道 | **本地 HTTP**（axum `127.0.0.1:17321`）+ REST；开发期 Vite 代理 `/api` | ADR-0001 |
+| Q3 | 凭据文件来源 | 源文件 `workbuddy-proto-20261113/run/outlook-mailboxes.txt`；已复制到本仓库 `run/`（gitignore）。解析顺序见 [architecture.md §2.2](architecture.md#22-数据与凭据路径) | architecture |
+| Q8 | `jobs.status` 缺 `aborted` | schema 已加入 `aborted` 并加 `CHECK` | `migrations/001_init.sql` |
 
-- 背景：需求方倾向 Rust + WebView，未定具体框架；已记录 [ADR-0001](decisions/0001-rust-gui-stack.md)。
-- 建议：Tauri v2（WebView2）+ 本地 axum + 静态前端。
-- 影响：项目脚手架、打包方式、IPC/HTTP 通道。
-- 状态：未决。
-
-### Q2. 前后端通道：本地 HTTP（REST + SSE）还是 Tauri IPC？
-
-- 规范 §18 已定义 REST + SSE；Tauri IPC 更省一层。
-- 建议：本地 HTTP，Tauri 只当外壳，前端可浏览器调试。
-- 影响：§18 是否原样实现；是否要防本机其他进程调用。
-- 状态：未决。
-
-### Q3. 凭据文件从哪里来？
-
-- 规范说 `run/outlook-mailboxes.txt`，但**当前工作区没有这个文件**。
-- 需要确认：由所有者提供文件？还是只通过 UI 粘贴导入？导入后是否需要删除源文件？
-- 建议：支持 `POST /senders/import` 粘贴 + 可选读取 `run/` 路径；源文件保持 gitignore。
-- 状态：未决（无真实账号不影响写代码，影响探活验收）。
+## P0 · 阻塞完整链路
 
 ### Q4. `refresh_token` 如何存储？
 
-- 规范默认明文存 SQLite（§14.1）。
+- 现状：按规范明文存 SQLite（`senders.refresh_token`）。
 - 建议：Windows Credential Manager（`keyring` crate）存 token，SQLite 只存引用；至少提供「加密存储」开关。
-- 风险：偏离规范；便携性下降（换机需重新导入）。
+- 风险：偏离规范；换机需重新导入。
 - 状态：未决。
 
 ### Q5. 断点续跑时，`sending` 状态的 job 怎么处理？
 
-- 规范 §17.4 直接退回 `queued`，但这可能重复发送「已发出但没来得及落库」的邮件。
+- 规范 §17.4 直接退回 `queued`，但可能重复发送「已发出但没来得及落库」的邮件。
 - 建议：退回前用 IMAP 查 `Sent` 确认；或标记 `needs_review` 让用户决定。v1 可先按规范实现并记录风险。
 - 状态：未决。
 
@@ -43,7 +31,7 @@
 
 - 规范 §16.1 要求必须带降级，但没规定来源。
 - 选项：① 自动转换（`html2text`）；② 模板里额外存一份 plain；③ 用户手填。
-- 建议：① 自动生成 + 编辑器可改（落库 `body_text`，需要加字段）。
+- 建议：① 自动生成 + 编辑器可改（需要给 `templates` 加 `body_text` 字段）。
 - 状态：未决。
 
 ### Q7. 收件人导入格式与去重规则
@@ -51,15 +39,9 @@
 - 规范只说粘贴 / .txt / .csv，`name`、`tags` 可选。
 - 需要定：CSV 是否有表头、列顺序、分隔符；`tags` 是导入级还是行级；N 天去重的 N 是否可配。
 - 建议：一行一个地址；CSV 支持 `email,name,tags` 无表头 + 自动识别表头；N 全局默认 30，可按任务覆盖。
-- 状态：未决。
+- 状态：未决（不影响发件账号页）。
 
 ## P1 · 不阻塞但需尽早定
-
-### Q8. `jobs.status` 的 `aborted` 缺失
-
-- §18.4 说终止后剩余 job 标 `aborted`，但 §14.5 的状态枚举只有 `queued|sending|sent|failed|throttled`。
-- 建议：扩展枚举并加 `CHECK` 约束。
-- 状态：待确认（可直接按建议实现）。
 
 ### Q9. 暂停/终止的语义
 
@@ -102,3 +84,9 @@
 | Q17 | 日配额重置用哪个时区 | 本机时区（规范），界面显示下次重置时间 |
 | Q18 | 参考代码疑似笔误（`campaign_['sent']`、`send_count`） | 已记入 [architecture.md](architecture.md#5-参考实现的注意事项)，实测后回填规范修订记录 |
 | Q19 | 本地 API 鉴权 | 随机 token + 校验 `Origin`，防止本机其他页面调用 |
+
+## 实现备注
+
+- 前端技术栈已按需求方要求定为 **React + Vite + Tailwind + shadcn/ui**，所有控件必须用 shadcn 组件。
+- 数据库路径与规范不同（`%APPDATA%\mail-sending\mailer.db`），原因见 [architecture.md §2.2](architecture.md#22-数据与凭据路径)。
+- 导入默认**不覆盖**已有 `refresh_token`，避免把轮换后的新 token 用旧文件覆盖（R10）；需要覆盖时显式勾选。
