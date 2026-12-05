@@ -39,7 +39,7 @@
 
 ### B3. 池化（§10.3）
 
-- [ ] 连发 10 封自动切换账号（worker 轮转已实现；未做 10 封实测）
+- [ ] 连发 10 封自动切换账号（3 账号 × 1 封实测轮转通过；未做 10 封长跑）
 - [ ] `554` 账号进冷却，24h 内不再被选中（逻辑已实现，未触发真实 554）
 - [x] `invalid_grant` 账号标记 `dead`（#1 实测 `AADSTS70000` 后置 `dead`）
 - [x] 每日 0 点 `sent_today` 归零（`reset_daily` 单测，按本地日期）
@@ -91,7 +91,7 @@
 | 检查 | 命令 | 状态 |
 |---|---|---|
 | 前端类型检查 + 构建 | `cd ui && npm run build` | [x] 通过 |
-| Rust 单元测试 | `cd src-tauri && cargo test` | [x] 29 passed |
+| Rust 单元测试 | `cd src-tauri && cargo test` | [x] 32 passed |
 | 无头 API | `MAILER_NO_WINDOW=1 cargo run` 后 `curl /api/mailer/health` | [x] 通过（端口 17395） |
 | 导入 50 个账号 | 前端「导入账号」或 POST `/senders/import` | [x] 新增 50、重复导入 50 条全部跳过 |
 | 单个账号换票 | POST `/senders/{id}/verify` | [x] 49/50 通过；#1 AADSTS70000 |
@@ -104,6 +104,9 @@
 | SSE 进度 | `GET /campaigns/{id}/stats/stream` | [x] 进度弹窗实时显示统计 |
 | IMAP Sent 核对 | `POST /campaigns/1/check-sent` | [x] 真实账号返回 verified=1；To + 中文 Subject 匹配 |
 | 退信扫描 | `POST /senders/2/scan-bounces` | [x] INBOX 打开成功，当前 0 封退信 |
+| 3 账号轮转 | 任务 2：3 收件人 × 3 账号 | [x] 3/3 sent，三个账号各 1 封、`warming` |
+| 关闭到托盘 | 向窗口发 WM_CLOSE | [x] `IsWindowVisible=false`，进程与 API 继续 |
+| NSIS 安装包 | `npm run desktop:build` | [x] 4.70 MiB，`target/release/bundle/nsis/` |
 | 五个页面 | 浏览器实测 | [x] 账号/收件人/模板/群发/日志均可导航 |
 | Tauri 窗口 | `cargo run` | [x] 1280×820，shadcn 界面渲染正常 |
 | 生产构建 | `npm run desktop:build -- --no-bundle` | [x] 嵌入 `ui/dist`，`custom-protocol` 生效 |
@@ -129,4 +132,8 @@
 | 2026-12-05 | IMAP 核对 | 通过 | `check-sent` 5.3s；verified=1；Sent 里 To/Subject 匹配，Subject 解码为「十二月产品更新」 |
 | 2026-12-05 | 退信扫描 | 通过 | `scan-bounces` 打开 INBOX，扫 7 天英文退信主题；当前 scanned=0 |
 | 2026-12-05 | `cargo test`（IMAP） | 29 passed | 新增 RFC 2047 解码、折行 header、DSN 地址提取 |
+| 2026-12-05 | 3 账号轮转 | 通过 | 任务 2：3 收件人、3 发件账号、cap=1；3/3 sent，各账号 `sent_today=1`、`warming` |
+| 2026-12-06 | 关闭到托盘 | 通过 | WM_CLOSE 后窗口隐藏、进程存活、`/health` 仍 200；托盘菜单退出才结束 |
+| 2026-12-06 | NSIS 安装包 | 通过 | `mail-sending_0.3.0_x64-setup.exe`，4.70 MiB |
+| 2026-12-06 | `cargo test`（健壮性） | 32 passed | 新增选号跳过满配额、任务配额+间隔、`sending` 重启恢复 |
 

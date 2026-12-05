@@ -78,6 +78,8 @@
   「邮件助理」+ 中文主题，验证 RFC 2047 编码链路。
 - **群发闭环实测**：导入 1 个收件人、建 1 个纯文本模板、建 1 个单账号任务；start 后 worker
   生成 1 个 job 并投递成功，任务 `done`，账号 `sent_today = 3`。
+- **轮转实测**：3 个收件人（账号 3/4/5 自己）+ 3 个发件账号（同 3/4/5），`per_sender_cap=1`，
+  3 封全部 `sent`、任务 `done`，三个账号各 `sent_today=1`、状态 `warming`，确认 round-robin 不重复用号。
 - 注意：lettre 默认只启用 `PLAIN/LOGIN`，必须在 `smtp.rs` 显式 `authentication([Xoauth2])`，
   否则会报「No compatible authentication mechanism」。
 
@@ -132,6 +134,14 @@
 - 退信扫描：INBOX 搜最近 7 天的 `Undeliverable` / `Delivery Status Notification` 等英文主题，
   从 DSN 正文提取地址，只把已存在的 `sent/failed` 收件人置为 `bounced`。
 - 已知限制：自动逐封核对仍靠手动按钮；退信主题若被本地化成中文可能漏扫。
+
+### 2.7 桌面生命周期与打包
+
+- **关闭窗口 = 最小化到托盘**：`on_window_event` 拦截 `CloseRequested`，`prevent_close` + `hide`；
+  worker 与 API 继续运行（Q12）。
+- **托盘菜单**：左键单击显示窗口；右键菜单「显示窗口 / 退出」。只有「退出」会结束进程。
+- **打包**：`bundle.active=true`，Windows 目标 NSIS；图标在 `src-tauri/icons/`。
+  命令 `npm run desktop:build`，产物在 `src-tauri/target/release/bundle/nsis/`。
 
 ## 3. 关键流程
 

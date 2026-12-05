@@ -1390,4 +1390,31 @@ mod tests {
         assert_eq!(cool.state, "ready");
         assert_eq!(cool.cooldown_remaining, 0);
     }
+
+    #[test]
+    fn restart_requeues_jobs_stuck_in_sending() {
+        let (_dir, db) = temp_db();
+        let conn = db.open().unwrap();
+        seed_parents(&conn);
+        conn.execute(
+            "INSERT INTO jobs (campaign_id, recipient_id, sender_id, to_email, subject, body,
+                               format, status, scheduled_at)
+             VALUES (1, 1, 1, 'a@b.com', 's', 'b', 'text', 'sending', 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(db.recover_sending_jobs().unwrap(), 1);
+        let conn = db.open().unwrap();
+        let (status, attempts): (String, i64) = conn
+            .query_row(
+                "SELECT status, attempts FROM jobs WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "queued");
+        assert_eq!(attempts, 1);
+    }
 }

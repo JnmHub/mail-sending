@@ -18,7 +18,7 @@
 |---|---|---|
 | [architecture.md](architecture.md) | 模块边界、数据流、Rust 技术选型 | 已定稿（v0.3） |
 | [decisions/0001-rust-gui-stack.md](decisions/0001-rust-gui-stack.md) | GUI / 前端 / 通道选型 | 已接受 |
-| [open-questions.md](open-questions.md) | 实现前必须先回答的问题 | 仅 Q4/Q12 待定 |
+| [open-questions.md](open-questions.md) | 实现前必须先回答的问题 | 仅 Q4 待定 |
 | [acceptance.md](acceptance.md) | 可勾选的验收清单 | 群发闭环已验收 |
 
 ## 文档约定

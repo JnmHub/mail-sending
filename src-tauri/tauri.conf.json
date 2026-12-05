@@ -25,6 +25,19 @@
     }
   },
   "bundle": {
-    "active": false
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "publisher": "JnmHub",
+    "copyright": "© 2026 JnmHub",
+    "category": "Productivity",
+    "shortDescription": "Outlook / Hotmail 邮箱池群发器",
+    "longDescription": "基于 Outlook / Hotmail 账号池的模板化群发工具：账号探活、收件人去重、模板变量、配额轮转与 IMAP 核对。"
   }
 }

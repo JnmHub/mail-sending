@@ -334,3 +334,106 @@ fn choose_sender(
     }
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> (tempfile::TempDir, AppState) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::Db::new(dir.path().join("test.db"));
+        db.init().unwrap();
+        let conn = db.open().unwrap();
+        conn.execute(
+            "INSERT INTO senders (email, client_id, refresh_token, state, day_quota, sent_today, last_sent_at, created_at)
+             VALUES ('a@hotmail.com', 'c', 't', 'ready', 4, 4, 0, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO senders (email, client_id, refresh_token, state, day_quota, sent_today, last_sent_at, created_at)
+             VALUES ('b@hotmail.com', 'c', 't', 'ready', 4, 0, 0, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO recipients (email, created_at) VALUES ('r@example.com', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO templates (name, display_name, format, subject, body, created_at, updated_at)
+             VALUES ('t', 'n', 'text', 's', 'b', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO campaigns (name, template_id, sender_ids, per_sender_cap, gap_seconds, created_at)
+             VALUES ('c', 1, '[1,2]', 2, 3.0, 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        (dir, AppState::new(db))
+    }
+
+    fn job(sender_id: i64) -> JobDto {
+        JobDto {
+            id: 1,
+            campaign_id: 1,
+            sender_id,
+            sender_email: String::new(),
+            to_email: "r@example.com".into(),
+            subject: "s".into(),
+            body: "b".into(),
+            from_name: "n".into(),
+            format: "text".into(),
+            status: "queued".into(),
+            attempts: 0,
+            message_id: String::new(),
+            error: String::new(),
+            scheduled_at: 0.0,
+            sent_at: 0.0,
+            recipient_id: 1,
+            imap_verified: false,
+        }
+    }
+
+    #[test]
+    fn skips_sender_when_day_quota_is_used_up() {
+        let (_dir, state) = setup();
+        let campaign = state.db.campaign(1).unwrap().unwrap();
+        let picked = choose_sender(&state, &campaign, &job(1), db::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(picked.id, 2);
+    }
+
+    #[test]
+    fn respects_task_cap_and_gap() {
+        let (_dir, state) = setup();
+        let conn = state.db.open().unwrap();
+        // b 已经在本任务发了 2 封，达到 per_sender_cap
+        for _ in 0..2 {
+            conn.execute(
+                "INSERT INTO jobs (campaign_id, recipient_id, sender_id, to_email, subject, body,
+                                   format, status, scheduled_at)
+                 VALUES (1, 1, 2, 'r@example.com', 's', 'b', 'text', 'sent', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        // a 刚发过，未达到 gap
+        conn.execute(
+            "UPDATE senders SET sent_today = 0, last_sent_at = ?1 WHERE id = 1",
+            [db::now() - 1.0],
+        )
+        .unwrap();
+        drop(conn);
+
+        let campaign = state.db.campaign(1).unwrap().unwrap();
+        assert!(choose_sender(&state, &campaign, &job(1), db::now())
+            .unwrap()
+            .is_none());
+    }
+}

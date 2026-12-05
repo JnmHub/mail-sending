@@ -7,8 +7,9 @@
 
 > **当前状态：v0.3 群发闭环可运行。**
 > 已完成：Tauri 窗口、SQLite、账号池、收件人、模板、群发任务与单 worker 队列、
-> SMTP XOAUTH2 真实投递、配额/冷却/跨日重置、SSE 进度、IMAP Sent 核对与退信扫描、shadcn/ui 全界面。
-> 未完成：自动逐封 IMAP、中文退信主题、断点续跑人工确认、托盘与打包。
+> SMTP XOAUTH2 真实投递、配额/冷却/跨日重置、SSE 进度、IMAP Sent 核对与退信扫描、
+> 托盘常驻与 NSIS 安装包、shadcn/ui 全界面。
+> 未完成：自动逐封 IMAP、中文退信主题、断点续跑人工确认。
 
 ## 技术栈
 
@@ -53,11 +54,12 @@ npm run dev
 ### 生产
 
 ```powershell
-npm run desktop:build -- --no-bundle
-.\src-tauri\target\release\mail-sending.exe
+npm run desktop:build
+# 安装包： src-tauri\target\release\bundle\nsis\mail-sending_0.3.0_x64-setup.exe
+# 绿色版： src-tauri\target\release\mail-sending.exe
 ```
 
-> 生产构建会嵌入 `ui/dist` 并通过 `http://tauri.localhost` 加载，不再依赖 Vite。
+> 关闭窗口会最小化到托盘，发信继续；彻底退出请用托盘右键菜单「退出」。
 > 手动用 cargo 构建时必须带 `--features custom-protocol`，否则会误用 `devUrl`：
 > `cd src-tauri; cargo build --release --features custom-protocol`。
 > 前端 HMR 走 Vite 的 `/api` 代理；生产走 `http://127.0.0.1:17321`，CORS 已放行 Tauri 源。
@@ -115,6 +117,7 @@ run/                本地凭据（gitignore，勿提交）
 - [x] 群发任务、队列生成、单 worker 轮转、SSE 进度
 - [x] 配额/冷却/跨日重置与 token 缓存
 - [x] IMAP Sent 核对与退信扫描（手动）
+- [x] 托盘常驻（关闭窗口不退出）与 NSIS 安装包
 - [ ] 自动逐封 IMAP、中文退信主题
-- [ ] 断点续跑人工确认、托盘与打包
+- [ ] 断点续跑人工确认
 - [ ] 按 [验收清单](docs/acceptance.md) 完整验收
