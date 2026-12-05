@@ -253,6 +253,11 @@ impl Db {
         if version < 4 {
             conn.execute_batch(include_str!("../migrations/004_jobs_imap.sql"))?;
             conn.execute_batch("PRAGMA user_version = 4;")?;
+            version = 4;
+        }
+        if version < 5 {
+            conn.execute_batch(include_str!("../migrations/005_jobs_imap_auto.sql"))?;
+            conn.execute_batch("PRAGMA user_version = 5;")?;
         }
         drop(conn);
         // 上次进程中断时 status=sending 的 job 结果未知，按 §17.4 退回队列（Q5）。
@@ -1151,10 +1156,47 @@ impl Db {
     pub fn mark_job_verified(&self, job_id: i64) -> anyhow::Result<()> {
         let conn = self.open()?;
         conn.execute(
-            "UPDATE jobs SET imap_verified = 1 WHERE id = ?1",
-            [job_id],
+            "UPDATE jobs
+             SET imap_verified = 1, imap_checked_at = ?2, imap_attempts = imap_attempts + 1
+             WHERE id = ?1",
+            params![job_id, now()],
         )?;
         Ok(())
+    }
+
+    /// 自动核对没找到 / 读取失败时记一次尝试，稍后再试。
+    pub fn mark_job_imap_attempt(&self, job_id: i64) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE jobs
+             SET imap_checked_at = ?2, imap_attempts = imap_attempts + 1
+             WHERE id = ?1",
+            params![job_id, now()],
+        )?;
+        Ok(())
+    }
+
+    /// 自动核对候选：已发送、未核对、至少 15 秒前发出、失败次数 < 3、距上次尝试 ≥ 5 分钟。
+    pub fn jobs_to_verify(&self, now: f64, limit: i64) -> anyhow::Result<Vec<JobDto>> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare(
+            "SELECT j.id, j.campaign_id, j.sender_id, COALESCE(s.email, ''), j.to_email,
+                    j.subject, j.body, j.from_name, j.format, j.status, j.attempts,
+                    j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id, j.imap_verified
+             FROM jobs j LEFT JOIN senders s ON s.id = j.sender_id
+             WHERE j.status = 'sent'
+               AND j.imap_verified = 0
+               AND j.sent_at > 0
+               AND j.sent_at <= ?1
+               AND j.imap_attempts < 3
+               AND (j.imap_checked_at = 0 OR j.imap_checked_at <= ?2)
+             ORDER BY j.sent_at LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![now - 15.0, now - 300.0, limit],
+            job_from_row,
+        )?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn mark_recipient_bounced(&self, email: &str) -> anyhow::Result<bool> {

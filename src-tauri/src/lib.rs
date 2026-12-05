@@ -10,6 +10,7 @@ pub mod scheduler;
 pub mod smtp;
 pub mod templates;
 pub mod tokens;
+pub mod verifier;
 
 use tauri::{
     menu::{Menu, MenuItem},

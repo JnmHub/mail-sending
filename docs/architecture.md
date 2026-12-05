@@ -41,7 +41,7 @@
 | 调度 | `scheduler.rs` | ✅ | 全局单 worker、配额/冷却/间隔、暂停/终止 |
 | API | `api.rs` | ✅ | 账号/收件人/模板/群发/SSE |
 | GUI | `ui/`（React + shadcn） | ✅ | 五个页面全部可用 |
-| Verifier | `imap_check.rs` | ✅ | Sent 核对 + INBOX 退信扫描（手动触发） |
+| Verifier | `imap_check.rs` + `verifier.rs` | ✅ | 自动/手动 Sent 核对 + 中英文退信扫描 |
 
 ### 2.1 状态与持久化
 
@@ -80,6 +80,9 @@
   生成 1 个 job 并投递成功，任务 `done`，账号 `sent_today = 3`。
 - **轮转实测**：3 个收件人（账号 3/4/5 自己）+ 3 个发件账号（同 3/4/5），`per_sender_cap=1`，
   3 封全部 `sent`、任务 `done`，三个账号各 `sent_today=1`、状态 `warming`，确认 round-robin 不重复用号。
+- **10 封长跑**：10 个账号各发 1 封给自己，10/10 `sent`、0 failed，任务 `done`，所有账号 `warming`。
+- **554 演练**：账号 2 当天第 5 封真实返回 `554 5.2.0 STOREDRV.Submission.Exception:OutboundSpamException`，
+  代码置 `throttled`、`last_throttled_at`，冷却约 24h；再次发信在预检阶段直接返回 `throttled`，未触碰 SMTP。
 - 注意：lettre 默认只启用 `PLAIN/LOGIN`，必须在 `smtp.rs` 显式 `authentication([Xoauth2])`，
   否则会报「No compatible authentication mechanism」。
 
@@ -131,9 +134,12 @@
 - 文件夹依次尝试 `Sent`、`"Sent Items"`；按 `TO "<addr>" SINCE <day-1> BEFORE <day+2>` 搜索。
 - **实测微软会重写 Sent 副本的 `Message-ID`**（变成 `DS0PP...@prod.outlook.com`），所以不能用发信时的
   Message-ID 核对；改为比对 `To` + RFC 2047 解码后的 `Subject`（中文主题不能直接 SUBJECT 搜索，§4.1）。
-- 退信扫描：INBOX 搜最近 7 天的 `Undeliverable` / `Delivery Status Notification` 等英文主题，
+- **自动核对**：`verifier.rs` 启动 20 秒后开始，每 60 秒挑最多 5 封「sent 且未核对」的 job；
+  未找到时 5 分钟后重试，最多 3 次。`MAILER_IMAP_AUTO=0` 可关闭。
+- 退信扫描：取 INBOX 最近 7 天的主题（一次 FETCH 批量取头），本地解码后匹配
+  `Undeliverable` / `Delivery Status Notification` / `退信` / `投递失败` / `未送达` 等中英文标记；
   从 DSN 正文提取地址，只把已存在的 `sent/failed` 收件人置为 `bounced`。
-- 已知限制：自动逐封核对仍靠手动按钮；退信主题若被本地化成中文可能漏扫。
+- 已知限制：退信扫描只取最近 150 封；自动核对最多 3 次，仍可能因服务器延迟漏判，可手动重试。
 
 ### 2.7 桌面生命周期与打包
 

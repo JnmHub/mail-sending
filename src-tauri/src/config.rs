@@ -18,6 +18,14 @@ pub fn headless() -> bool {
     )
 }
 
+/// 自动 IMAP 核对默认开启；`MAILER_IMAP_AUTO=0` 可关闭。
+pub fn imap_auto() -> bool {
+    !matches!(
+        env::var("MAILER_IMAP_AUTO").as_deref(),
+        Ok("0") | Ok("false") | Ok("FALSE")
+    )
+}
+
 /// 数据目录：默认 `%APPDATA%\mail-sending`，可用 `MAILER_DATA_DIR` 覆盖。
 /// 规范里的 `data/mailer.db` 是开发期约定，桌面端放到系统数据目录更稳妥。
 pub fn data_dir() -> PathBuf {

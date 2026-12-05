@@ -1,6 +1,6 @@
 # 待决问题
 
-> 状态：Q1–Q3、Q5–Q7、Q9–Q13 已定/已实现；Q4 仍待确认。
+> 状态：全部已定/已实现；Q4 按需求方决定**不做**（继续明文 SQLite）。
 > 规范没覆盖的问题记在这里，确认后回填 `docs/spec/` 或 ADR。
 
 ## 已解决
@@ -11,13 +11,14 @@
 | Q2 | 前后端通道 | **本地 HTTP**（axum `127.0.0.1:17321`）+ REST；开发期 Vite 代理 `/api` | ADR-0001 |
 | Q3 | 凭据文件来源 | 源文件 `workbuddy-proto-20261113/run/outlook-mailboxes.txt`；已复制到本仓库 `run/`（gitignore）。解析顺序见 [architecture.md §2.2](architecture.md#22-数据与凭据路径) | architecture |
 | Q8 | `jobs.status` 缺 `aborted` | schema 已加入 `aborted` 并加 `CHECK` | `migrations/001_init.sql` |
+| Q4 | refresh_token 存储 | **不做加密**：按规范明文 SQLite（需求方决定） | `docs/open-questions.md` |
 | Q5 | 断点续跑 | 启动时把 `sending` 退回 `queued` 并 `attempts+1`（§17.4）；结果未知可能重发的风险保留 | `db::recover_sending_jobs` |
 | Q6 | HTML 纯文本降级 | 自动用 `templates::html_to_text` 生成；模板仍只存 HTML | `src/templates.rs` |
 | Q7 | 收件人导入/去重 | 一行 `email[,name[,tags]]`，逗号或 Tab；文件内 + DB 双重去重；N 固定 30 天 | `src/recipients.rs` |
 | Q9 | 暂停/终止语义 | 暂停不打断已取出的 job；终止把剩余 `queued → aborted`，不可恢复 | `scheduler.rs` + `api.rs` |
 | Q11 | 并发模型 | 全局单 worker，任务串行 | `scheduler.rs` |
 | Q13 | 变量校验 | 白名单 `email/name/sender_name/date`，其他变量保存时拒绝 | `templates::validate` |
-| Q10 | IMAP 核对 | 手动 Sent 核对 + 退信扫描已实现；自动逐封留 v2 | `src/imap_check.rs` |
+| Q10 | IMAP 核对 | 自动 + 手动 Sent 核对、中英文退信扫描已实现 | `src/imap_check.rs` + `verifier.rs` |
 | Q12 | 关闭窗口后继续发信 | 关闭 = 隐藏到托盘，worker 继续；托盘「退出」结束进程 | `src/lib.rs` |
 
 ## P0 · 阻塞完整链路
@@ -27,7 +28,7 @@
 - 现状：按规范明文存 SQLite（`senders.refresh_token`）。
 - 建议：Windows Credential Manager（`keyring` crate）存 token，SQLite 只存引用；至少提供「加密存储」开关。
 - 风险：偏离规范；换机需重新导入。
-- 状态：未决。
+- 状态：**不做**（需求方 2026-12-06 决定）。继续按规范明文存 SQLite，依赖本机磁盘权限。
 
 ### Q5. 断点续跑时，`sending` 状态的 job 怎么处理？
 
@@ -62,7 +63,7 @@
 
 - 规范标「可选，但强烈建议」。
 - 建议：v1 提供手动「核对已发送」按钮 + 退信扫描；自动逐封核对放 v2（成本高、偶发 `SSLEOFError`）。
-- 状态：v0.3 已实现手动 Sent 核对 + 退信扫描；自动逐封仍放 v2。
+- 状态：v0.3 已实现自动 + 手动 Sent 核对，以及中英文退信扫描。
 
 ### Q11. 多任务并发模型
 

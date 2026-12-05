@@ -7,9 +7,9 @@
 
 > **当前状态：v0.3 群发闭环可运行。**
 > 已完成：Tauri 窗口、SQLite、账号池、收件人、模板、群发任务与单 worker 队列、
-> SMTP XOAUTH2 真实投递、配额/冷却/跨日重置、SSE 进度、IMAP Sent 核对与退信扫描、
-> 托盘常驻与 NSIS 安装包、shadcn/ui 全界面。
-> 未完成：自动逐封 IMAP、中文退信主题、断点续跑人工确认。
+> SMTP XOAUTH2 真实投递、配额/冷却/跨日重置、SSE 进度、自动 IMAP Sent 核对、
+> 中英文退信扫描、托盘常驻与 NSIS 安装包、shadcn/ui 全界面。
+> 未完成：断点续跑人工确认、代码签名/自动更新。
 
 ## 技术栈
 
@@ -74,7 +74,8 @@ src-tauri/          Rust 后端 + Tauri 宿主
   src/templates.rs  变量校验、渲染、HTML 降级
   src/recipients.rs 收件人文本解析与去重
   src/smtp.rs       SMTP STARTTLS + XOAUTH2 + MIME 构造
-  src/imap_check.rs IMAP Sent 核对 + 退信扫描
+  src/imap_check.rs IMAP Sent 核对 + 中英文退信扫描
+  src/verifier.rs   自动 IMAP 核对循环
   src/tokens.rs     access_token 缓存（按 scope 分开，提前 5 分钟刷新）
   src/db.rs         SQLite schema、配额/冷却、跨日重置
   src/oauth.rs      微软 consumers 换票
@@ -116,8 +117,9 @@ run/                本地凭据（gitignore，勿提交）
 - [x] 收件人导入/去重、模板 CRUD/复制/预览
 - [x] 群发任务、队列生成、单 worker 轮转、SSE 进度
 - [x] 配额/冷却/跨日重置与 token 缓存
-- [x] IMAP Sent 核对与退信扫描（手动）
+- [x] IMAP Sent 核对（自动 + 手动）与中英文退信扫描
 - [x] 托盘常驻（关闭窗口不退出）与 NSIS 安装包
-- [ ] 自动逐封 IMAP、中文退信主题
+- [x] 10 封长跑轮转与 554 冷却真实触发
 - [ ] 断点续跑人工确认
+- [ ] 代码签名 / 自动更新
 - [ ] 按 [验收清单](docs/acceptance.md) 完整验收

@@ -7,6 +7,7 @@ use crate::{
     smtp::{self, SendFailure, SendOutcome},
     templates,
     tokens::{TokenCache, TokenError},
+    verifier,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -123,6 +124,7 @@ pub fn router(state: AppState) -> Router {
 pub async fn serve(listener: std::net::TcpListener, state: AppState) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::from_std(listener)?;
     scheduler::spawn(state.clone());
+    verifier::spawn(state.clone());
     axum::serve(listener, router(state)).await?;
     Ok(())
 }
@@ -1248,6 +1250,7 @@ async fn check_campaign_sent(
                 verified += 1;
             }
             Ok(false) => {
+                state.db.mark_job_imap_attempt(job.id).map_err(ApiError::db)?;
                 missing += 1;
                 errors.push(json!({
                     "job_id": job.id,
@@ -1256,6 +1259,7 @@ async fn check_campaign_sent(
                 }));
             }
             Err(err) => {
+                let _ = state.db.mark_job_imap_attempt(job.id);
                 errors.push(json!({ "job_id": job.id, "to": job.to_email, "error": err }));
             }
         }

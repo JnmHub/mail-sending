@@ -267,31 +267,46 @@ pub struct BounceHit {
 }
 
 /// 扫 INBOX 里最近 7 天的退信通知，返回正文中出现的收件人地址。
-/// 只保留像邮箱的 token，并排除发件账号自己。
+/// 不用 SUBJECT 搜索中文（规范 §4.1），而是取回最近 150 封的 Subject 解码后本地判断，
+/// 同时支持英文和中文退信主题。
 pub fn scan_bounces(email: &str, token: &str) -> Result<Vec<BounceHit>, String> {
     with_session(email, token, |session| {
         session
             .examine("INBOX")
             .map_err(|err| format!("打开 INBOX 失败：{err}"))?;
-        let since = since_date(7);
-        let subjects = [
-            "Undeliverable",
-            "Delivery Status Notification",
-            "Mail delivery failed",
-            "Undelivered Mail Returned to Sender",
-        ];
-        let mut ids: HashSet<u32> = HashSet::new();
-        for subject in subjects {
-            let query = format!("SUBJECT \"{subject}\" SINCE {since}");
-            if let Ok(found) = session.search(&query) {
-                ids.extend(found);
+        let ids = session
+            .search(&format!("SINCE {}", since_date(7)))
+            .map_err(|err| format!("搜索 INBOX 失败：{err}"))?;
+        let mut seqs: Vec<u32> = ids.into_iter().collect();
+        if seqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        seqs.sort_unstable();
+        let start = seqs[seqs.len().saturating_sub(150)];
+        let end = *seqs.last().unwrap_or(&start);
+
+        let headers = session
+            .fetch(
+                format!("{start}:{end}"),
+                "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])",
+            )
+            .map_err(|err| format!("读取 INBOX 头失败：{err}"))?;
+
+        let mut bounce_seqs: Vec<u32> = Vec::new();
+        for fetch in headers.iter() {
+            let Some(header) = fetch.header() else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(header);
+            let raw = header_value(&text, "subject").unwrap_or_default();
+            let subject = decode_header(&raw);
+            if looks_like_bounce(&subject) {
+                bounce_seqs.push(fetch.message);
             }
         }
 
-        let mut seqs: Vec<u32> = ids.into_iter().collect();
-        seqs.sort_unstable();
         let mut recipients: HashSet<String> = HashSet::new();
-        for seq in seqs.iter().rev().take(50) {
+        for seq in bounce_seqs.iter().take(50) {
             let fetches = match session.fetch(seq.to_string(), "(BODY.PEEK[TEXT])") {
                 Ok(fetches) => fetches,
                 Err(_) => continue,
@@ -316,6 +331,29 @@ pub fn scan_bounces(email: &str, token: &str) -> Result<Vec<BounceHit>, String> 
         hits.sort_by(|a, b| a.recipient.cmp(&b.recipient));
         Ok(hits)
     })
+}
+
+/// 判断主题是否像退信通知（英文 + 中文）。
+pub fn looks_like_bounce(subject: &str) -> bool {
+    let lower = subject.to_lowercase();
+    const MARKERS: [&str; 15] = [
+        "undeliverable",
+        "delivery status notification",
+        "mail delivery failed",
+        "undelivered mail returned",
+        "returned to sender",
+        "failure notice",
+        "delivery failure",
+        "退信",
+        "投递失败",
+        "未送达",
+        "传递状态",
+        "无法送达",
+        "发送失败",
+        "邮件退回",
+        "退件",
+    ];
+    MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
 /// 从 DSN 正文里提取邮箱候选。纯函数，方便单测。
@@ -364,6 +402,14 @@ mod tests {
         let value = since_date(7);
         assert_eq!(value.len(), 11);
         assert_eq!(value.chars().nth(2), Some('-'));
+    }
+
+    #[test]
+    fn detects_bounce_subjects_in_both_languages() {
+        assert!(looks_like_bounce("Undeliverable: Mail delivery failed"));
+        assert!(looks_like_bounce("退信通知：投递失败"));
+        assert!(looks_like_bounce("邮件未送达"));
+        assert!(!looks_like_bounce("十二月产品更新"));
     }
 
     #[test]
