@@ -109,6 +109,7 @@
 | 10 封长跑 | 任务 3：10 收件人 × 10 账号 | [x] 10/10 sent，0 failed，各账号 1/4、`warming` |
 | 554 真实触发 | 账号 2 当天第 5 封 | [x] `OutboundSpamException` → `throttled`，预检直接拒绝 |
 | 关闭到托盘 | 向窗口发 WM_CLOSE | [x] `IsWindowVisible=false`，进程与 API 继续 |
+| 自定义标题栏 | `decorations=false` + 前端 TitleBar | [x] 拖动区/最小化/最大化/关闭；`WS_THICKFRAME` 可缩放 |
 | NSIS 安装包 | `npm run desktop:build` | [x] 4.70 MiB，`target/release/bundle/nsis/` |
 | 五个页面 | 浏览器实测 | [x] 账号/收件人/模板/群发/日志均可导航 |
 | Tauri 窗口 | `cargo run` | [x] 1280×820，shadcn 界面渲染正常 |
@@ -141,6 +142,7 @@
 | 2026-12-06 | `cargo test`（健壮性） | 32 passed | 新增选号跳过满配额、任务配额+间隔、`sending` 重启恢复 |
 | 2026-12-06 | 自动 IMAP 核对 | 通过 | 4 封历史 job + 10 封压力任务在 1–2 分钟内全部自动 `imap_verified=1` |
 | 2026-12-06 | 中英文退信 | 通过 | 单测覆盖 `退信 / 投递失败 / 未送达` 与英文 DSN 主题；扫描 0 命中 |
+| 2026-12-06 | 自定义标题栏 | 通过 | `decorations=false`；最大化 `IsZoomed=true`、最小化 `IsIconic=true`；关闭后窗口隐藏、进程存活；窗口样式含 `WS_THICKFRAME` |
 | 2026-12-06 | 10 封长跑 | 通过 | 任务 3：10 个账号各 1 封，10/10 sent、0 failed、任务 `done`，各账号 `sent_today=1` |
 | 2026-12-06 | 554 真实触发 | 通过 | 账号 2 第 5 封返回 `554 ... OutboundSpamException`；状态 `throttled`、冷却 86399s、`last_error` 落库 |
 | 2026-12-06 | 冷却预检 | 通过 | 冷却中再次 `test-send` 返回 `throttled`，未发起 SMTP |

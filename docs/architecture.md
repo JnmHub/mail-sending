@@ -143,6 +143,10 @@
 
 ### 2.7 桌面生命周期与打包
 
+- **无边框窗口**：`decorations: false`；前端 `TitleBar` 自己实现拖拽区、最小化、最大化/还原、关闭，
+  全部控件为 shadcn Button + lucide 图标。
+- **权限最小化**：`capabilities/default.json` 只额外放行 `minimize`、`toggle-maximize`、`close`、
+  `start-dragging`，其余窗口能力走 `core:window:default`。
 - **关闭窗口 = 最小化到托盘**：`on_window_event` 拦截 `CloseRequested`，`prevent_close` + `hide`；
   worker 与 API 继续运行（Q12）。
 - **托盘菜单**：左键单击显示窗口；右键菜单「显示窗口 / 退出」。只有「退出」会结束进程。

@@ -42,7 +42,10 @@ export function AppSidebar({
   senderCount: number
 }) {
   return (
-    <Sidebar collapsible="icon">
+    <Sidebar
+      collapsible="icon"
+      className="top-10 h-[calc(100svh-2.5rem)]"
+    >
       <SidebarHeader>
         <SidebarMenu>
           <SidebarMenuItem>

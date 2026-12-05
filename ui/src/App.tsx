@@ -13,6 +13,7 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 import { AppSidebar, type PageKey } from "@/components/app-sidebar"
+import { TitleBar } from "@/components/title-bar"
 import { ImportDialog } from "@/components/senders/import-dialog"
 import { SenderEditDialog } from "@/components/senders/sender-edit-dialog"
 import { SenderSendDialog } from "@/components/senders/send-dialog"
@@ -228,7 +229,9 @@ export default function App() {
 
   return (
     <TooltipProvider>
-      <SidebarProvider>
+      <div className="flex h-svh flex-col">
+        <TitleBar />
+        <SidebarProvider className="min-h-0 flex-1">
         <AppSidebar
           activePage={page}
           onNavigate={setPage}
@@ -444,6 +447,7 @@ export default function App() {
           onSent={() => void load(true)}
         />
       </SidebarProvider>
+      </div>
     </TooltipProvider>
   )
 }
