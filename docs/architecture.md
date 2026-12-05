@@ -41,11 +41,11 @@
 | 调度 | `scheduler.rs` | ✅ | 全局单 worker、配额/冷却/间隔、暂停/终止 |
 | API | `api.rs` | ✅ | 账号/收件人/模板/群发/SSE |
 | GUI | `ui/`（React + shadcn） | ✅ | 五个页面全部可用 |
-| Verifier | `imap.rs`（待建，可选） | ⬜ | 查 `Sent`、识别退信 |
+| Verifier | `imap_check.rs` | ✅ | Sent 核对 + INBOX 退信扫描（手动触发） |
 
 ### 2.1 状态与持久化
 
-- **进程内缓存**：access_token（sender_id → token, expires_at），提前 5 分钟刷新；发送时代码只从 `tokens.rs` 取 token。
+- **进程内缓存**：access_token 按 `(sender_id, scope)` 缓存（SMTP / IMAP 分开），提前 5 分钟刷新；发送与核对各用各的 scope。
 - **落盘唯一事实**：`senders`、`recipients`、`templates`、`campaigns`、`jobs`、`events`；`app_meta` 只存跨日重置日期。
 - **refresh_token 回写**：发送前后任何一次换票，只要返回新值就立即更新 `senders.refresh_token`，并与内存缓存同步（R10）。
 - **单写者**：SQLite 只开一个写连接 / 一个写任务，避免 `database is locked`；读连接可并发（WAL）。
@@ -91,6 +91,7 @@
 | `PATCH` | `/api/mailer/senders/{id}` | `{display_name?, day_quota?, enabled?}` |
 | `POST` | `/api/mailer/senders/{id}/verify` | 真实换票探活，轮换 token 立即落盘 |
 | `POST` | `/api/mailer/senders/{id}/test-send` | **规范外调试端点**：单封真实发信，计入配额与状态 |
+| `POST` | `/api/mailer/senders/{id}/scan-bounces` | IMAP 扫 INBOX 退信，命中地址置 `bounced` |
 | `GET` | `/api/mailer/recipients` | `?state=&q=&page=&page_size=`，含状态计数 |
 | `POST` | `/api/mailer/recipients/import` | `{text, tags?}`，一行 `email[,name[,tags]]` |
 | `POST` | `/api/mailer/recipients/import-to-unsubscribe` | 加入退订黑名单 |
@@ -108,6 +109,7 @@
 | `GET` | `/api/mailer/campaigns/{id}/jobs` | 逐封日志（`?limit=`） |
 | `GET` | `/api/mailer/campaigns/{id}/stats` | 统计快照 |
 | `GET` | `/api/mailer/campaigns/{id}/stats/stream` | **SSE**，每秒推送 `stats` 事件 |
+| `POST` | `/api/mailer/campaigns/{id}/check-sent` | IMAP 核对最近 10 封未核对的 sent job |
 
 `test-send` 请求体：`{to, subject, text, html?, display_name?}`。`text` 始终必填；`html` 存在时
 邮件为 `multipart/alternative`（§16.1）。返回 `{ok, message_id, warnings}`，业务失败也返回 200。
@@ -120,6 +122,16 @@
 - **去重窗口固定 30 天**：`dedupe_days` 尚未做成任务参数（Q7）。
 - **HTML 降级由 `html_to_text` 自动生成**：Q6 选择「自动转换」，模板只存一份 HTML。
 - **单 worker**：全局串行，够用且不易触发风控（Q11）。
+
+### 2.6 IMAP 核对（v0.3）
+
+- 连接 `outlook.office365.com:993`，XOAUTH2，token 用 `IMAP.AccessAsUser.All` scope（与 SMTP 分开缓存）。
+- 文件夹依次尝试 `Sent`、`"Sent Items"`；按 `TO "<addr>" SINCE <day-1> BEFORE <day+2>` 搜索。
+- **实测微软会重写 Sent 副本的 `Message-ID`**（变成 `DS0PP...@prod.outlook.com`），所以不能用发信时的
+  Message-ID 核对；改为比对 `To` + RFC 2047 解码后的 `Subject`（中文主题不能直接 SUBJECT 搜索，§4.1）。
+- 退信扫描：INBOX 搜最近 7 天的 `Undeliverable` / `Delivery Status Notification` 等英文主题，
+  从 DSN 正文提取地址，只把已存在的 `sent/failed` 收件人置为 `bounced`。
+- 已知限制：自动逐封核对仍靠手动按钮；退信主题若被本地化成中文可能漏扫。
 
 ## 3. 关键流程
 

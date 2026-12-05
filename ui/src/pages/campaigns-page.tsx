@@ -8,6 +8,7 @@ import {
   MoreHorizontal,
   Pause,
   Plus,
+  ShieldCheck,
   Square,
   TriangleAlert,
 } from "lucide-react"
@@ -103,6 +104,7 @@ export function CampaignsPage() {
   const [progressId, setProgressId] = useState<number | null>(null)
   const [stats, setStats] = useState<CampaignStats | null>(null)
   const [jobs, setJobs] = useState<Job[]>([])
+  const [checkingSent, setCheckingSent] = useState(false)
   const sourceRef = useRef<EventSource | null>(null)
 
   const load = useCallback(async () => {
@@ -214,6 +216,36 @@ export function CampaignsPage() {
       })
     } finally {
       setBusyId(null)
+    }
+  }
+
+  async function handleCheckSent() {
+    if (progressId === null) return
+    setCheckingSent(true)
+    try {
+      const result = await api.checkCampaignSent(progressId)
+      if (result.ok) {
+        toast.success(
+          `Sent 核对：${result.verified ?? 0}/${result.checked ?? 0} 封已确认`,
+          {
+            description:
+              result.errors && result.errors.length > 0
+                ? `${result.errors.length} 封未找到或读取异常`
+                : undefined,
+          },
+        )
+        setJobs(await api.campaignJobs(progressId, 200))
+      } else {
+        toast.error("核对失败", {
+          description: result.detail ?? result.error,
+        })
+      }
+    } catch (err) {
+      toast.error("核对失败", {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setCheckingSent(false)
     }
   }
 
@@ -635,13 +667,29 @@ export function CampaignsPage() {
           </DialogHeader>
 
           {stats ? (
-            <div className="flex flex-wrap gap-2 text-sm">
+            <div className="flex flex-wrap items-center gap-2 text-sm">
               <Badge variant="secondary">排队 {stats.queued}</Badge>
               <Badge variant="outline">发送中 {stats.sending}</Badge>
               <Badge>已发送 {stats.sent}</Badge>
               <Badge variant="destructive">失败 {stats.failed}</Badge>
               {stats.aborted > 0 ? (
                 <Badge variant="outline">终止 {stats.aborted}</Badge>
+              ) : null}
+              {stats.sent > 0 ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="ml-auto"
+                  onClick={() => void handleCheckSent()}
+                  disabled={checkingSent}
+                >
+                  {checkingSent ? (
+                    <LoaderCircle className="animate-spin" />
+                  ) : (
+                    <ShieldCheck />
+                  )}
+                  核对 Sent
+                </Button>
               ) : null}
             </div>
           ) : null}
@@ -653,6 +701,7 @@ export function CampaignsPage() {
                   <TableHead>收件人</TableHead>
                   <TableHead>发件账号</TableHead>
                   <TableHead>状态</TableHead>
+                  <TableHead>IMAP</TableHead>
                   <TableHead>时间</TableHead>
                   <TableHead className="min-w-48">错误</TableHead>
                 </TableRow>
@@ -667,6 +716,18 @@ export function CampaignsPage() {
                         {JOB_STATUS[job.status] ?? job.status}
                       </Badge>
                     </TableCell>
+                    <TableCell>
+                      {job.imap_verified ? (
+                        <Badge
+                          variant="outline"
+                          className="border-emerald-500/40 text-emerald-700"
+                        >
+                          已核对
+                        </Badge>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">—</span>
+                      )}
+                    </TableCell>
                     <TableCell className="text-xs text-muted-foreground">
                       {formatTime(job.sent_at)}
                     </TableCell>
@@ -677,7 +738,7 @@ export function CampaignsPage() {
                 ))}
                 {jobs.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={5} className="py-8 text-center text-sm text-muted-foreground">
+                    <TableCell colSpan={6} className="py-8 text-center text-sm text-muted-foreground">
                       还没有队列，点「开始」生成。
                     </TableCell>
                   </TableRow>

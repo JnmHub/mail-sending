@@ -26,7 +26,7 @@
 - [ ] 换票成功，`access_token` 长度 > 1000（未单独打印长度；换票成功已由 SMTP AUTH 反证）
 - [x] SMTP `AUTH` 返回 `235`（lettre 未暴露 235；投递成功说明认证通过）
 - [x] 投递返回 250 且无被拒收件人（id=2 向自己发 2 封，均 250）
-- [ ] IMAP `Sent` 能查到，`From` / `To` / `Subject` 正确（尚未接 IMAP）
+- [x] IMAP `Sent` 能查到，`From` / `To` / `Subject` 正确（按 To + 解码 Subject 匹配；微软会重写 Message-ID）
 - [ ] 中文主题不乱码（已按 RFC 2047 编码并有单测，待收件箱人工确认）
 
 ### B2. 内容（§10.2）
@@ -68,7 +68,7 @@
 | 11 | 断点续跑 | 杀掉进程重启，不重复发 | 🟡 启动时 `sending → queued`；已知可能重发（Q5） |
 | 12 | 实时进度（SSE） | 界面数字实时跳 | [x] `/stats/stream` + 进度弹窗 |
 | 13 | HTML 模式 | 同时带 `text/plain` 降级 | [x] `html_to_text` + 单测；模板页可选 HTML |
-| 14 | 退信识别 | 主题含 `Undeliverable` 自动标 `bounced` | [ ] |
+| 14 | 退信识别 | 主题含 `Undeliverable` 自动标 `bounced` | 🟡 扫描 API + 账号菜单已实现；未收到真实退信可验证 |
 
 ## D. 业务不变量测试（对应 §15 R1–R11）
 
@@ -91,7 +91,7 @@
 | 检查 | 命令 | 状态 |
 |---|---|---|
 | 前端类型检查 + 构建 | `cd ui && npm run build` | [x] 通过 |
-| Rust 单元测试 | `cd src-tauri && cargo test` | [x] 25 passed |
+| Rust 单元测试 | `cd src-tauri && cargo test` | [x] 29 passed |
 | 无头 API | `MAILER_NO_WINDOW=1 cargo run` 后 `curl /api/mailer/health` | [x] 通过（端口 17395） |
 | 导入 50 个账号 | 前端「导入账号」或 POST `/senders/import` | [x] 新增 50、重复导入 50 条全部跳过 |
 | 单个账号换票 | POST `/senders/{id}/verify` | [x] 49/50 通过；#1 AADSTS70000 |
@@ -102,6 +102,8 @@
 | 容量预估 | POST `/campaigns/estimate` | [x] 单账号剩余 2 封，预计 1 天 |
 | 群发闭环 | 创建 → start → 自动投递 | [x] 1/1 sent，任务 `done`，Message-ID 落库 |
 | SSE 进度 | `GET /campaigns/{id}/stats/stream` | [x] 进度弹窗实时显示统计 |
+| IMAP Sent 核对 | `POST /campaigns/1/check-sent` | [x] 真实账号返回 verified=1；To + 中文 Subject 匹配 |
+| 退信扫描 | `POST /senders/2/scan-bounces` | [x] INBOX 打开成功，当前 0 封退信 |
 | 五个页面 | 浏览器实测 | [x] 账号/收件人/模板/群发/日志均可导航 |
 | Tauri 窗口 | `cargo run` | [x] 1280×820，shadcn 界面渲染正常 |
 | 生产构建 | `npm run desktop:build -- --no-bundle` | [x] 嵌入 `ui/dist`，`custom-protocol` 生效 |
@@ -124,4 +126,7 @@
 | 2026-12-05 | 群发闭环 | 通过 | 1 收件人、1 账号、模板「十二月更新」；23:12:16 start → 23:12:27 done，job sent，Message-ID `<5e71d2fb-…@hotmail.com>` |
 | 2026-12-05 | 账号状态 | 通过 | id=2 `sent_today=3`、`total_sent=3`、`warming`；收件人 `state=sent`、`send_count=1` |
 | 2026-12-05 | 五页 UI | 通过 | 账号/收件人/模板/群发/日志导航与数据渲染正常；SSE 进度弹窗显示 1/1 |
+| 2026-12-05 | IMAP 核对 | 通过 | `check-sent` 5.3s；verified=1；Sent 里 To/Subject 匹配，Subject 解码为「十二月产品更新」 |
+| 2026-12-05 | 退信扫描 | 通过 | `scan-bounces` 打开 INBOX，扫 7 天英文退信主题；当前 scanned=0 |
+| 2026-12-05 | `cargo test`（IMAP） | 29 passed | 新增 RFC 2047 解码、折行 header、DSN 地址提取 |
 

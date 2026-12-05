@@ -3,7 +3,7 @@ use crate::{
     db::{
         self, CampaignDto, CampaignStats, Db, JobDto, SenderDto, TemplateDto,
     },
-    oauth, recipients, scheduler,
+    imap_check, oauth, recipients, scheduler,
     smtp::{self, SendFailure, SendOutcome},
     templates,
     tokens::{TokenCache, TokenError},
@@ -70,6 +70,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/mailer/senders/{id}", patch(patch_sender))
         .route("/api/mailer/senders/{id}/verify", post(verify_sender))
         .route("/api/mailer/senders/{id}/test-send", post(test_send))
+        .route(
+            "/api/mailer/senders/{id}/scan-bounces",
+            post(scan_bounces),
+        )
         .route("/api/mailer/recipients", get(list_recipients))
         .route("/api/mailer/recipients/import", post(import_recipients))
         .route(
@@ -104,6 +108,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/mailer/campaigns/{id}/abort", post(abort_campaign))
         .route("/api/mailer/campaigns/{id}/jobs", get(list_jobs))
         .route("/api/mailer/campaigns/{id}/stats", get(campaign_stats))
+        .route(
+            "/api/mailer/campaigns/{id}/check-sent",
+            post(check_campaign_sent),
+        )
         .route(
             "/api/mailer/campaigns/{id}/stats/stream",
             get(campaign_stats_stream),
@@ -417,7 +425,11 @@ async fn test_send(
         .map(str::to_string);
 
     for attempt in 0..2 {
-        let token = match state.tokens.get(&state.http, &state.db, id).await {
+        let token = match state
+            .tokens
+            .get(&state.http, &state.db, id, oauth::SCOPE_SMTP)
+            .await
+        {
             Ok(token) => token,
             Err(TokenError::OAuth(err)) => return handle_oauth_failure(&state, id, err),
             Err(TokenError::Db(err)) => return Err(ApiError::db(err)),
@@ -1135,4 +1147,201 @@ async fn campaign_stats_stream(
         }
     };
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+async fn check_campaign_sent(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    if state.db.campaign(id).map_err(ApiError::db)?.is_none() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "任务不存在",
+        ));
+    }
+    let jobs = state
+        .db
+        .unverified_sent_jobs(id, 10)
+        .map_err(ApiError::db)?;
+    if jobs.is_empty() {
+        return Ok(Json(json!({
+            "ok": true,
+            "checked": 0,
+            "verified": 0,
+            "missing": 0,
+            "errors": [],
+        })));
+    }
+
+    let mut verified = 0;
+    let mut missing = 0;
+    let mut checked = 0;
+    let mut errors: Vec<Value> = Vec::new();
+
+    for job in jobs {
+        checked += 1;
+        if job.message_id.is_empty() {
+            missing += 1;
+            continue;
+        }
+        let token = match state
+            .tokens
+            .get(
+                &state.http,
+                &state.db,
+                job.sender_id,
+                oauth::SCOPE_IMAP,
+            )
+            .await
+        {
+            Ok(token) => token,
+            Err(TokenError::OAuth(err)) => {
+                return Ok(Json(json!({
+                    "ok": false,
+                    "error": err.code().unwrap_or("imap_token_failed"),
+                    "detail": err.detail(),
+                    "checked": checked,
+                    "verified": verified,
+                    "missing": missing,
+                    "errors": errors,
+                })));
+            }
+            Err(err) => {
+                return Err(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "imap_token_failed",
+                    err.to_string(),
+                ))
+            }
+        };
+
+        let email = job.sender_email.clone();
+        let to = job.to_email.clone();
+        let subject = job.subject.clone();
+        let sent_at = job.sent_at;
+        let outcome = tokio::task::spawn_blocking(move || {
+            imap_check::check_sent(&email, &token, &to, &subject, sent_at)
+        })
+        .await
+        .map_err(|err| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "worker_failed",
+                err.to_string(),
+            )
+        })?;
+
+        match outcome {
+            Ok(true) => {
+                state.db.mark_job_verified(job.id).map_err(ApiError::db)?;
+                state
+                    .db
+                    .insert_event(
+                        Some(job.id),
+                        Some(job.sender_id),
+                        "info",
+                        "imap_verified",
+                        &format!("message_id={}", job.message_id),
+                    )
+                    .map_err(ApiError::db)?;
+                verified += 1;
+            }
+            Ok(false) => {
+                missing += 1;
+                errors.push(json!({
+                    "job_id": job.id,
+                    "to": job.to_email,
+                    "error": "Sent 文件夹里没找到匹配的收件人 + 主题",
+                }));
+            }
+            Err(err) => {
+                errors.push(json!({ "job_id": job.id, "to": job.to_email, "error": err }));
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "checked": checked,
+        "verified": verified,
+        "missing": missing,
+        "errors": errors,
+    })))
+}
+
+async fn scan_bounces(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let sender = state
+        .db
+        .sender(id)
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "账号不存在"))?;
+    let token = match state
+        .tokens
+        .get(&state.http, &state.db, id, oauth::SCOPE_IMAP)
+        .await
+    {
+        Ok(token) => token,
+        Err(TokenError::OAuth(err)) => {
+            return Ok(Json(json!({
+                "ok": false,
+                "error": err.code().unwrap_or("imap_token_failed"),
+                "detail": err.detail(),
+            })));
+        }
+        Err(err) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "imap_token_failed",
+                err.to_string(),
+            ))
+        }
+    };
+
+    let email = sender.email.clone();
+    let hits = tokio::task::spawn_blocking(move || imap_check::scan_bounces(&email, &token))
+        .await
+        .map_err(|err| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "worker_failed",
+                err.to_string(),
+            )
+        })?;
+
+    match hits {
+        Ok(list) => {
+            let mut bounced = 0;
+            for hit in &list {
+                if state
+                    .db
+                    .mark_recipient_bounced(&hit.recipient)
+                    .map_err(ApiError::db)?
+                {
+                    bounced += 1;
+                }
+            }
+            let _ = state.db.insert_event(
+                None,
+                Some(id),
+                "info",
+                "bounce_scan",
+                &format!("scanned={} bounced={bounced}", list.len()),
+            );
+            Ok(Json(json!({
+                "ok": true,
+                "scanned": list.len(),
+                "bounced": bounced,
+                "recipients": list.iter().map(|hit| &hit.recipient).collect::<Vec<_>>(),
+            })))
+        }
+        Err(err) => Ok(Json(json!({
+            "ok": false,
+            "error": "imap_failed",
+            "detail": err,
+        }))),
+    }
 }

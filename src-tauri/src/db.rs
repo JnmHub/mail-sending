@@ -125,6 +125,7 @@ pub struct JobDto {
     pub scheduled_at: f64,
     pub sent_at: f64,
     pub recipient_id: i64,
+    pub imap_verified: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +206,7 @@ fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobDto> {
         scheduled_at: row.get(13)?,
         sent_at: row.get(14)?,
         recipient_id: row.get(15)?,
+        imap_verified: row.get::<_, i64>(16)? != 0,
     })
 }
 
@@ -246,6 +248,11 @@ impl Db {
         if version < 3 {
             conn.execute_batch(include_str!("../migrations/003_jobs_from_name.sql"))?;
             conn.execute_batch("PRAGMA user_version = 3;")?;
+            version = 3;
+        }
+        if version < 4 {
+            conn.execute_batch(include_str!("../migrations/004_jobs_imap.sql"))?;
+            conn.execute_batch("PRAGMA user_version = 4;")?;
         }
         drop(conn);
         // 上次进程中断时 status=sending 的 job 结果未知，按 §17.4 退回队列（Q5）。
@@ -969,7 +976,7 @@ impl Db {
             .query_row(
                 "SELECT j.id, j.campaign_id, j.sender_id, COALESCE(s.email, ''), j.to_email,
                         j.subject, j.body, j.from_name, j.format, j.status, j.attempts,
-                        j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id
+                        j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id, j.imap_verified
                  FROM jobs j LEFT JOIN senders s ON s.id = j.sender_id
                  WHERE j.campaign_id = ?1 AND j.status = 'queued' AND j.scheduled_at <= ?2
                  ORDER BY j.scheduled_at, j.id LIMIT 1",
@@ -1115,12 +1122,50 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT j.id, j.campaign_id, j.sender_id, COALESCE(s.email, ''), j.to_email,
                     j.subject, j.body, j.from_name, j.format, j.status, j.attempts,
-                    j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id
+                    j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id, j.imap_verified
              FROM jobs j LEFT JOIN senders s ON s.id = j.sender_id
              WHERE j.campaign_id = ?1 ORDER BY j.id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![campaign_id, limit], job_from_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn unverified_sent_jobs(
+        &self,
+        campaign_id: i64,
+        limit: i64,
+    ) -> anyhow::Result<Vec<JobDto>> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare(
+            "SELECT j.id, j.campaign_id, j.sender_id, COALESCE(s.email, ''), j.to_email,
+                    j.subject, j.body, j.from_name, j.format, j.status, j.attempts,
+                    j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id, j.imap_verified
+             FROM jobs j LEFT JOIN senders s ON s.id = j.sender_id
+             WHERE j.campaign_id = ?1 AND j.status = 'sent' AND j.imap_verified = 0
+             ORDER BY j.sent_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![campaign_id, limit], job_from_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn mark_job_verified(&self, job_id: i64) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE jobs SET imap_verified = 1 WHERE id = ?1",
+            [job_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_recipient_bounced(&self, email: &str) -> anyhow::Result<bool> {
+        let conn = self.open()?;
+        let changed = conn.execute(
+            "UPDATE recipients
+             SET state = 'bounced', last_error = '服务器退信（IMAP 扫描）'
+             WHERE email = ?1 AND state IN ('sent', 'failed')",
+            [email],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn pick_running_campaign(&self) -> anyhow::Result<Option<CampaignDto>> {

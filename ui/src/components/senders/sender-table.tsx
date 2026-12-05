@@ -1,5 +1,6 @@
 import {
   LoaderCircle,
+  MailX,
   MoreHorizontal,
   Pencil,
   Send,
@@ -83,6 +84,7 @@ interface SenderTableProps {
   onVerify: (sender: Sender) => void
   onEdit: (sender: Sender) => void
   onSend: (sender: Sender) => void
+  onScanBounces: (sender: Sender) => void
 }
 
 export function SenderTable({
@@ -92,6 +94,7 @@ export function SenderTable({
   onVerify,
   onEdit,
   onSend,
+  onScanBounces,
 }: SenderTableProps) {
   if (loading && senders.length === 0) {
     return (
@@ -211,6 +214,10 @@ export function SenderTable({
                       <DropdownMenuItem onSelect={() => onSend(sender)}>
                         <Send />
                         测试发信
+                      </DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => onScanBounces(sender)}>
+                        <MailX />
+                        扫描退信
                       </DropdownMenuItem>
                     </DropdownMenuContent>
                   </DropdownMenu>

@@ -18,7 +18,7 @@ const MIN_TTL: i64 = 60;
 
 #[derive(Default)]
 pub struct TokenCache {
-    entries: Mutex<HashMap<i64, Entry>>,
+    entries: Mutex<HashMap<(i64, String), Entry>>,
 }
 
 struct Entry {
@@ -42,8 +42,10 @@ impl TokenCache {
         http: &reqwest::Client,
         db: &Db,
         sender_id: i64,
+        scope: &str,
     ) -> Result<String, TokenError> {
-        match self.entries.lock().expect("token cache poisoned").get(&sender_id) {
+        let key = (sender_id, scope.to_string());
+        match self.entries.lock().expect("token cache poisoned").get(&key) {
             Some(entry) if entry.expires_at > Instant::now() => return Ok(entry.token.clone()),
             _ => {}
         }
@@ -52,7 +54,7 @@ impl TokenCache {
             .sender_secret(sender_id)?
             .ok_or_else(|| TokenError::NotFound("账号不存在".to_string()))?;
 
-        let token = oauth::refresh_token(http, &client_id, &refresh_token).await?;
+        let token = oauth::refresh_token_with_scope(http, &client_id, &refresh_token, scope).await?;
 
         // 只要返回了新值就回写；旧 token 可能已经被微软作废。
         let rotated = token
@@ -63,7 +65,7 @@ impl TokenCache {
 
         let ttl = (token.expires_in - REFRESH_MARGIN).max(MIN_TTL);
         self.entries.lock().expect("token cache poisoned").insert(
-            sender_id,
+            key,
             Entry {
                 token: token.access_token.clone(),
                 expires_at: Instant::now() + Duration::from_secs(ttl as u64),
@@ -77,6 +79,6 @@ impl TokenCache {
         self.entries
             .lock()
             .expect("token cache poisoned")
-            .remove(&sender_id);
+            .retain(|(id, _), _| *id != sender_id);
     }
 }

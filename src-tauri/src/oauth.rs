@@ -6,6 +6,7 @@ use serde_json::Value;
 pub const TOKEN_URL: &str =
     "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
 pub const SCOPE_SMTP: &str = "https://outlook.office.com/SMTP.Send offline_access";
+pub const SCOPE_IMAP: &str = "https://outlook.office.com/IMAP.AccessAsUser.All offline_access";
 
 #[derive(Debug, Clone)]
 pub struct TokenSet {
@@ -44,13 +45,22 @@ pub async fn refresh_token(
     client_id: &str,
     refresh_token: &str,
 ) -> Result<TokenSet, OAuthError> {
+    refresh_token_with_scope(http, client_id, refresh_token, SCOPE_SMTP).await
+}
+
+pub async fn refresh_token_with_scope(
+    http: &reqwest::Client,
+    client_id: &str,
+    refresh_token: &str,
+    scope: &str,
+) -> Result<TokenSet, OAuthError> {
     let response = http
         .post(TOKEN_URL)
         .form(&[
             ("client_id", client_id),
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
-            ("scope", SCOPE_SMTP),
+            ("scope", scope),
         ])
         .send()
         .await?;

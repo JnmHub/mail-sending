@@ -6,6 +6,7 @@
 use crate::{
     api::AppState,
     db::{self, CampaignDto, JobDto, SenderDto},
+    oauth,
     smtp::{self, SendFailure, SendOutcome},
     templates,
     tokens::TokenError,
@@ -65,7 +66,11 @@ async fn tick(state: &AppState, campaign: &CampaignDto) -> anyhow::Result<Durati
 
     state.db.set_job_sending(job.id, sender.id)?;
 
-    let token = match state.tokens.get(&state.http, &state.db, sender.id).await {
+    let token = match state
+        .tokens
+        .get(&state.http, &state.db, sender.id, oauth::SCOPE_SMTP)
+        .await
+    {
         Ok(token) => token,
         Err(TokenError::OAuth(err)) => {
             let code = err.code().unwrap_or("network_error").to_string();
@@ -117,7 +122,11 @@ async fn tick(state: &AppState, campaign: &CampaignDto) -> anyhow::Result<Durati
         SendOutcome::Failed(SendFailure::Auth(detail)) => {
             // 换一次票再试；仍失败说明授权已废。
             state.tokens.invalidate(sender.id);
-            match state.tokens.get(&state.http, &state.db, sender.id).await {
+            match state
+                .tokens
+                .get(&state.http, &state.db, sender.id, oauth::SCOPE_SMTP)
+                .await
+            {
                 Ok(token) => match deliver(&job, &sender, &token).await {
                     SendOutcome::Sent { message_id, .. } => {
                         mark_sent(state, campaign, &job, &sender, &message_id)?;

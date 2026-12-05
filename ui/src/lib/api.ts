@@ -207,6 +207,26 @@ export interface Job {
   error: string
   scheduled_at: number
   sent_at: number
+  imap_verified: boolean
+}
+
+export interface CheckSentResult {
+  ok: boolean
+  checked?: number
+  verified?: number
+  missing?: number
+  errors?: { job_id: number; to?: string; error: string }[]
+  error?: string
+  detail?: string
+}
+
+export interface BounceScanResult {
+  ok: boolean
+  scanned?: number
+  bounced?: number
+  recipients?: string[]
+  error?: string
+  detail?: string
 }
 
 export interface CampaignInput {
@@ -331,4 +351,8 @@ export const api = {
     request<Job[]>(`/campaigns/${id}/jobs?limit=${limit}`),
   campaignStats: (id: number) =>
     request<CampaignStats>(`/campaigns/${id}/stats`),
+  checkCampaignSent: (id: number) =>
+    request<CheckSentResult>(`/campaigns/${id}/check-sent`, { method: "POST" }),
+  scanBounces: (id: number) =>
+    request<BounceScanResult>(`/senders/${id}/scan-bounces`, { method: "POST" }),
 }

@@ -200,6 +200,30 @@ export default function App() {
     void load(true)
   }
 
+  async function handleScanBounces(sender: Sender) {
+    const toastId = toast.loading(`正在扫描 ${sender.email} 的退信通知…`)
+    try {
+      const result = await api.scanBounces(sender.id)
+      if (result.ok) {
+        toast.success(
+          `扫描完成：${result.scanned ?? 0} 封退信，标记 ${result.bounced ?? 0} 个地址`,
+          { id: toastId },
+        )
+        await load(true)
+      } else {
+        toast.error("扫描失败", {
+          id: toastId,
+          description: result.detail ?? result.error,
+        })
+      }
+    } catch (err) {
+      toast.error("扫描失败", {
+        id: toastId,
+        description: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
   const online = health?.ok === true
 
   return (
@@ -371,6 +395,7 @@ export default function App() {
                       onVerify={(sender) => void handleVerify(sender)}
                       onEdit={(sender) => setEditTarget(sender)}
                       onSend={(sender) => setSendTarget(sender)}
+                      onScanBounces={(sender) => void handleScanBounces(sender)}
                     />
                     {visible.length === 0 ? (
                       <p className="py-6 text-center text-sm text-muted-foreground">
