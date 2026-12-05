@@ -1,0 +1,753 @@
+<!-- 规范原文 · 第 2 部分（产品层）· 章节 13–21 · 未经改写。协议层见 01-protocol.md -->
+
+# 第二部分 · 产品规格
+
+> 上面 1-12 章是**协议层**（怎么把信发出去）。
+> 下面 13 章起是**产品层**（把这个能力做成一个群发客户端）。
+>
+> 产品只服务一个场景：**用微软邮箱（Outlook / Hotmail）群发**。不要做通用 SMTP。
+
+---
+
+## 13. 产品定义
+
+### 13.1 定位
+
+| 项 | 定义 |
+|---|---|
+| 名称 | 微软邮箱群发器（暂定） |
+| 支持渠道 | **仅** Outlook / Hotmail（`@hotmail.com` / `@outlook.com` / `@live.com`） |
+| 核心能力 | 模板化群发：多选发件邮箱 × 多选收件人 × 配额控制 |
+| 不做 | 通用 SMTP 配置、其他邮箱服务商、邮件营销自动化漏斗 |
+
+### 13.2 边界（明确不做）
+
+- ❌ 不做通用 SMTP/IMAP 服务器配置（只认微软那两个端点）
+- ❌ 不做收件人 CRM（只做名单导入 + 状态标记）
+- ❌ 不做 A/B 测试、打开率追踪（像素追踪会显著降低进箱率）
+- ❌ 不做定时营销日历（只做「现在发」+ 配额排队）
+
+### 13.3 一条硬约束（**实现方必读**）
+
+**`From` 地址必须等于 SMTP 登录的账号，不能伪造。**
+
+微软会在 `MAIL FROM` 阶段校验发件人是否拥有该邮箱，不匹配直接：
+
+```
+550 5.7.60 SMTP; Client does not have permissions to send as this sender
+```
+
+**推论：模板里「固定发件人」只能固定「显示名」，不能固定「地址」。**
+
+```
+✅ 正确：From: TokenAV 团队 <sender001@hotmail.com>
+         From: TokenAV 团队 <sender003@hotmail.com>
+         ↑ 显示名固定，地址随轮转账号变
+
+❌ 错误：From: TokenAV 团队 <team@example.com>
+         ↑ 用 hotmail 账号发，却写 example.com 的地址 → 550
+```
+
+如果业务上必须让收件人看到 `@example.com`，**只能用 ESP（12.3 节），不能用 hotmail 池**。
+
+这条决定了下面所有设计：**「发件人」在数据模型里拆成两个字段**——`displayName`（可固定）+ `accountEmail`（随轮转）。
+
+---
+
+## 14. 数据模型
+
+SQLite，单文件 `data/mailer.db`。开 WAL 模式支持并发读。
+
+### 14.1 发件账号 `senders`
+
+```sql
+CREATE TABLE senders (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  email             TEXT    NOT NULL UNIQUE,      -- aasxxx@hotmail.com
+  client_id         TEXT    NOT NULL,             -- 9e5f94bc-...
+  refresh_token     TEXT    NOT NULL,             -- 轮换后必须回写
+  display_name      TEXT    NOT NULL DEFAULT '',  -- 默认显示名，可被模板覆盖
+  state             TEXT    NOT NULL DEFAULT 'cold',
+                            -- cold | warming | ready | throttled | dead | blocked
+  day_quota         INTEGER NOT NULL DEFAULT 4,   -- 每日最多发几封
+  sent_today        INTEGER NOT NULL DEFAULT 0,
+  total_sent        INTEGER NOT NULL DEFAULT 0,
+  fail_count        INTEGER NOT NULL DEFAULT 0,
+  last_sent_at      REAL    NOT NULL DEFAULT 0,
+  last_throttled_at REAL    NOT NULL DEFAULT 0,
+  last_error        TEXT    NOT NULL DEFAULT '',
+  created_at        REAL    NOT NULL,
+  warmup_started_at REAL    NOT NULL DEFAULT 0,
+  enabled           INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE INDEX idx_senders_pick ON senders(state, enabled, sent_today, last_sent_at);
+```
+
+**状态机：**
+
+```
+cold ──(发送成功 1 封)──→ warming ──(满 7 天)──→ ready
+                                                   │
+   ┌───────────────────────────────────────────────┤
+   │ 554 OutboundSpamException                     │ invalid_grant
+   ▼                                               ▼
+throttled ──(24h 后)──→ ready                    dead
+   │
+   └─ interaction_required ──→ blocked（人工处理）
+```
+
+### 14.2 收件人 `recipients`
+
+```sql
+CREATE TABLE recipients (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  email        TEXT    NOT NULL UNIQUE,      -- 全局去重
+  name         TEXT    NOT NULL DEFAULT '',  -- 可选，用于 {{name}} 变量
+  tags         TEXT    NOT NULL DEFAULT '',  -- 逗号分隔
+  state        TEXT    NOT NULL DEFAULT 'pending',
+                       -- pending | sending | sent | failed | bounced | unsubscribed
+  last_sent_at REAL    NOT NULL DEFAULT 0,
+  send_count   INTEGER NOT NULL DEFAULT 0,   -- 累计发送次数（防重复骚扰）
+  last_error   TEXT    NOT NULL DEFAULT '',
+  created_at   REAL    NOT NULL
+);
+
+CREATE INDEX idx_recipients_state ON recipients(state, last_sent_at);
+```
+
+**去重规则（可配）：**
+
+```
+同一收件人，N 天内不重复发（默认 N=30）
+```
+
+导入名单时先 `INSERT OR IGNORE`，再按 `last_sent_at` 过滤。
+
+### 14.3 模板 `templates`
+
+```sql
+CREATE TABLE templates (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  name          TEXT    NOT NULL,
+  display_name  TEXT    NOT NULL DEFAULT '',   -- 发件人显示名，如「TokenAV 团队」
+  format        TEXT    NOT NULL DEFAULT 'text',
+                        -- text | html
+  subject       TEXT    NOT NULL,
+  body          TEXT    NOT NULL,              -- 正文（纯文本或 HTML 源码）
+  variables     TEXT    NOT NULL DEFAULT '',   -- 用到的变量名，逗号分隔，供校验
+  copied_from   INTEGER NOT NULL DEFAULT 0,    -- 复制来源模板 id
+  created_at    REAL    NOT NULL,
+  updated_at    REAL    NOT NULL
+);
+```
+
+**「一个模板固定一个发件人」的落地：**
+
+| 字段 | 含义 | 是否被群发覆盖 |
+|---|---|---|
+| `display_name` | 收件人看到的发件人名 | ❌ 不覆盖（模板说了算） |
+| 实际地址 | 来自当前轮转的 sender | ✅ 每封不同 |
+
+### 14.4 群发任务 `campaigns`
+
+```sql
+CREATE TABLE campaigns (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  name           TEXT    NOT NULL,
+  template_id    INTEGER NOT NULL REFERENCES templates(id),
+  sender_ids     TEXT    NOT NULL,   -- JSON 数组，多选发件邮箱
+  per_sender_cap INTEGER NOT NULL DEFAULT 4,
+                                     -- 单个发件邮箱「本次任务」最多发几个
+  gap_seconds    REAL    NOT NULL DEFAULT 3.0,
+  batch_size     INTEGER NOT NULL DEFAULT 5,
+  batch_interval REAL    NOT NULL DEFAULT 45.0,
+  status         TEXT    NOT NULL DEFAULT 'draft',
+                         -- draft | running | paused | done | aborted
+  total          INTEGER NOT NULL DEFAULT 0,
+  sent           INTEGER NOT NULL DEFAULT 0,
+  failed         INTEGER NOT NULL DEFAULT 0,
+  created_at     REAL    NOT NULL,
+  started_at     REAL    NOT NULL DEFAULT 0,
+  finished_at    REAL    NOT NULL DEFAULT 0
+);
+```
+
+### 14.5 发送队列 `jobs`
+
+**一封一个收件人**——这是整个系统的核心不变量。
+
+```sql
+CREATE TABLE jobs (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id   INTEGER NOT NULL REFERENCES campaigns(id),
+  recipient_id  INTEGER NOT NULL REFERENCES recipients(id),
+  sender_id     INTEGER NOT NULL REFERENCES senders(id),
+  to_email      TEXT    NOT NULL,   -- 冗余，方便查日志
+  subject       TEXT    NOT NULL,   -- 渲染后的快照
+  body          TEXT    NOT NULL,   -- 渲染后的快照（改了模板不影响已排队的）
+  format        TEXT    NOT NULL,
+  status        TEXT    NOT NULL DEFAULT 'queued',
+                        -- queued | sending | sent | failed | throttled
+  attempts      INTEGER NOT NULL DEFAULT 0,
+  message_id    TEXT    NOT NULL DEFAULT '',
+  error         TEXT    NOT NULL DEFAULT '',
+  scheduled_at  REAL    NOT NULL,
+  sent_at       REAL    NOT NULL DEFAULT 0,
+
+  -- 硬约束：一个 job 只能有一个收件人
+  CHECK (to_email NOT LIKE '%,%')
+);
+
+CREATE INDEX idx_jobs_pick ON jobs(campaign_id, status, scheduled_at);
+```
+
+`CHECK (to_email NOT LIKE '%,%')` 是**数据库级**的兜底——防止上层代码不小心塞进多地址。
+
+### 14.6 事件日志 `events`
+
+```sql
+CREATE TABLE events (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id     INTEGER,
+  sender_id  INTEGER,
+  at         REAL    NOT NULL,
+  level      TEXT    NOT NULL,   -- info | warn | error
+  action     TEXT    NOT NULL,   -- sent | throttled | auth_failed | failed | retried
+  detail     TEXT    NOT NULL DEFAULT ''
+);
+```
+
+---
+
+## 15. 核心业务规则（不变量）
+
+实现时这些是**必须**成立的，写测试要逐条覆盖：
+
+| # | 规则 | 违反后果 |
+|---|---|---|
+| R1 | **一封邮件只有一个收件人**，且在 `To` | 多收件人 = 群发特征，直接降权 |
+| R2 | **`CC` / `BCC` 永远为空** | `BCC` 是垃圾邮件第一特征 |
+| R3 | **`From` 地址 == SMTP 登录账号** | 否则 `550 5.7.60` |
+| R4 | **单发件账号 ≤ `day_quota`** | 超了 `554 OutboundSpamException` |
+| R5 | **单发件账号本次任务 ≤ `per_sender_cap`** | 业务侧配额，与 R4 取 `min` |
+| R6 | **同一账号两封间隔 ≥ `gap_seconds`**（默认 3s） | 突发会被限流 |
+| R7 | **`554` 的账号 24h 内不再被选中** | 重试只会加重风控 |
+| R8 | **`invalid_grant` 的账号立即移出池** | 每封都会失败 |
+| R9 | **同一收件人 N 天内不重复发** | 骚扰投诉 |
+| R10 | **`refresh_token` 轮换立即落盘** | 第二天全池失效 |
+| R11 | **每日 0 点（本地时区）重置 `sent_today`** | 配额算错 |
+
+### 15.1 配额的两个层级
+
+```
+实际可发 = min(sender.day_quota - sender.sent_today,   ← 平台日配额（硬）
+              campaign.per_sender_cap - 本任务已发)      ← 业务配额（软）
+```
+
+例：`day_quota=4`，`per_sender_cap=2`，这个账号今天发了 1 封 → 本次任务还能发 `min(3, 1) = 1` 封。
+
+### 15.2 容量计算
+
+```python
+def campaign_capacity(campaign, senders, recipients_count):
+    """本次任务最多能发多少封 / 需要跨几天。"""
+    per = 0
+    for sender in senders:
+        # 平台侧：今天还能发几封
+        platform_left = max(0, sender['day_quota'] - sender['sent_today'])
+        # 业务侧：本次任务还剩几封
+        business_left = campaign['per_sender_cap']
+        per += min(platform_left, business_left)
+
+    days = 1 if recipients_count <= per else math.ceil(recipients_count / per) if per else 99
+    return {'capacity_today': per, 'days_needed': days}
+```
+
+**界面上必须显示这个数字**，用户点「开始」前就知道要发几天。
+
+---
+
+## 16. 模板系统
+
+### 16.1 两种格式
+
+| 格式 | 存储 | 发送 | 适用 |
+|---|---|---|---|
+| `text` | 纯文本 | `set_content(body, charset='utf-8')` | **推荐**，进箱率最高 |
+| `html` | HTML 源码 | `set_content(html, subtype='html', charset='utf-8')` | 需要排版/图片 |
+
+**HTML 模式要强制加纯文本降级**（否则部分客户端显示空白）：
+
+```python
+msg.set_content(plain_text)
+msg.add_alternative(html_source, subtype='html')
+```
+
+### 16.2 变量
+
+| 变量 | 替换为 | 示例 |
+|---|---|---|
+| `{{email}}` | 收件人地址 | `user@example.com` |
+| `{{name}}` | 收件人姓名（空则用 `{{email}}` 的 @ 前缀） | `105626` |
+| `{{sender_name}}` | 模板的 `display_name` | `TokenAV 团队` |
+| `{{date}}` | 发送日期 | `2026-12-05` |
+
+**渲染时机：入队时渲染一次，存进 `jobs.subject/body`**。这样改模板不影响已排队的信。
+
+```python
+def render(template, recipient, sender):
+    data = {
+        'email': recipient['email'],
+        'name': recipient['name'] or recipient['email'].split('@')[0],
+        'sender_name': template['display_name'],
+        'date': time.strftime('%Y-%m-%d'),
+    }
+    def sub(text):
+        for key, value in data.items():
+            text = text.replace('{{%s}}' % key, str(value))
+        return text
+    return sub(template['subject']), sub(template['body'])
+```
+
+### 16.3 复制模板
+
+「复制」= 整行复制 + 名称加后缀 + 记录 `copied_from`：
+
+```python
+def duplicate_template(template_id):
+    src = db.one('SELECT * FROM templates WHERE id = ?', (template_id,))
+    name = src['name']
+    # 名称递增：副本 → 副本 2 → 副本 3
+    base = name.split(' 副本')[0]
+    n = 1
+    while db.one('SELECT 1 FROM templates WHERE name = ?', ('%s 副本%s' % (base, '' if n == 1 else ' %d' % n),)):
+        n += 1
+    suffix = '' if n == 1 else ' %d' % n
+    return db.insert('templates', {
+        **{k: src[k] for k in ('display_name', 'format', 'subject', 'body', 'variables')},
+        'name': '%s 副本%s' % (base, suffix),
+        'copied_from': template_id,
+        'created_at': time.time(),
+        'updated_at': time.time(),
+    })
+```
+
+### 16.4 预览
+
+预览必须**在沙箱 iframe 里渲染**，不能直接 `innerHTML`（用户可能粘贴带 `<script>` 的内容）：
+
+```html
+<iframe
+  sandbox=""
+  srcdoc="<pre style='white-space:pre-wrap;font-family:inherit'>{{escaped_body}}</pre>"
+></iframe>
+```
+
+- `sandbox=""` 空值 = 禁用一切脚本/表单/弹窗
+- HTML 模板用 `sandbox` 不带 `allow-scripts`
+- 纯文本模板用 `<pre>` 保留换行
+
+**预览还要显示：**
+
+```
+From:    TokenAV 团队 <aasxxx0471@hotmail.com>   ← 用第一个选中的发件账号
+To:      user@example.com                          ← 用第一个收件人
+Subject: TokenAV 近期福利更新...
+---
+(正文)
+```
+
+### 16.5 发送前检查（保存时执行）
+
+| 检查 | 处理 |
+|---|---|
+| 主题为空 | ❌ 阻止保存 |
+| 主题含「测试」「test」 | ⚠ 警告（实测会进垃圾箱，见 5.2） |
+| 正文为空 | ❌ 阻止保存 |
+| `display_name` 为空 | ⚠ 警告（实测裸地址进垃圾箱） |
+| 正文含短链（bit.ly / t.cn 等） | ⚠ 警告（高风险） |
+| 正文含内网 IP | ⚠ 警告 |
+| HTML 里有 `<script>` | ❌ 阻止保存（会被判定恶意） |
+| 变量未定义 | ❌ 阻止保存 |
+
+```python
+SPAM_SUBJECT_WORDS = ('测试', 'test', '验证码', '免费领取')
+SHORT_LINK_HOSTS = ('bit.ly', 't.cn', 'url.cn', 'tinyurl.com', 'dwz.cn')
+
+def check_template(template):
+    problems, warnings = [], []
+    if not template['subject'].strip():
+        problems.append('主题不能为空')
+    if not template['body'].strip():
+        problems.append('正文不能为空')
+    if not template['display_name'].strip():
+        warnings.append('没设显示名，裸地址进垃圾箱概率高')
+    lowered = template['subject'].lower()
+    for word in SPAM_SUBJECT_WORDS:
+        if word in lowered:
+            warnings.append('主题含「%s」，实测容易进垃圾箱' % word)
+    for host in SHORT_LINK_HOSTS:
+        if host in template['body']:
+            warnings.append('含短链 %s，风险高' % host)
+    if template['format'] == 'html' and '<script' in template['body'].lower():
+        problems.append('HTML 里不能有 <script>')
+    return problems, warnings
+```
+
+---
+
+## 17. 群发编排
+
+### 17.1 用户操作流程
+
+```
+① 导入收件人
+     粘贴 / 上传 .txt / .csv
+     → 去重 → 显示「新增 120 个，跳过重复 35 个」
+     ↓
+② 选发件邮箱（多选）
+     ☑ aasxxx0471@hotmail.com   今日 1/4
+     ☑ sender003@hotmail.com  今日 0/4
+     ☐ sender005@hotmail.com   已冷却（今天 21:10 触发限流）
+     ↓
+③ 选模板（一个模板 = 一个发件人显示名）
+     模板：TokenAV 福利更新  →  From: TokenAV 团队
+     ↓
+④ 设配额
+     单个发件邮箱最多发：[4] 封
+     同账号间隔：[3] 秒
+     ↓
+     容量预览：2 个账号 × 4 封 = 8 封/天
+               120 个收件人 → 需要 15 天
+     ↓
+⑤ 预览（第 1 个收件人的实际效果）
+     ↓
+⑥ 开始 → 队列执行，实时进度
+```
+
+### 17.2 队列生成
+
+```python
+def build_jobs(campaign_id):
+    """把「多收件人 × 多发件账号」摊平成 N 个单收件人 job。"""
+    campaign = db.one('SELECT * FROM campaigns WHERE id = ?', (campaign_id,))
+    template = db.one('SELECT * FROM templates WHERE id = ?', (campaign['template_id'],))
+    sender_ids = json.loads(campaign['sender_ids'])
+    senders = [db.one('SELECT * FROM senders WHERE id = ?', (i,)) for i in sender_ids]
+    senders = [s for s in senders if s and s['enabled'] and s['state'] not in ('dead', 'blocked')]
+    if not senders:
+        raise ValueError('没有可用的发件账号')
+
+    recipients = db.query("""
+        SELECT * FROM recipients
+        WHERE state IN ('pending', 'failed')
+          AND (last_sent_at = 0 OR last_sent_at < ?)
+        ORDER BY id
+    """, (time.time() - 30 * 86400,))
+
+    jobs = []
+    idx = 0
+    for recipient in recipients:
+        # 轮转分配发件账号（round-robin，带配额检查）
+        for _ in range(len(senders) * 2):     # 最多绕两圈
+            sender = senders[idx % len(senders)]
+            idx += 1
+            used = sum(1 for j in jobs if j['sender_id'] == sender['id'])
+            platform_left = sender['day_quota'] - sender['sent_today']
+            if used < min(platform_left, campaign['per_sender_cap']):
+                break
+        else:
+            break        # 所有账号配额都用完了，剩下的明天发
+
+        subject, body = render(template, recipient, sender)
+        jobs.append({
+            'campaign_id': campaign_id,
+            'recipient_id': recipient['id'],
+            'sender_id': sender['id'],
+            'to_email': recipient['email'],      # 只有一个地址
+            'subject': subject,
+            'body': body,
+            'format': template['format'],
+            'status': 'queued',
+            'scheduled_at': time.time(),
+        })
+
+    db.insert_many('jobs', jobs)
+    db.update('campaigns', campaign_id, {'total': len(jobs)})
+    return len(jobs)
+```
+
+### 17.3 执行循环
+
+```python
+def run_campaign(campaign_id, stop_event):
+    while not stop_event.is_set():
+        job = db.one("""
+            SELECT * FROM jobs
+            WHERE campaign_id = ? AND status = 'queued'
+            ORDER BY scheduled_at, id LIMIT 1
+        """, (campaign_id,))
+        if job is None:
+            break
+
+        sender = db.one('SELECT * FROM senders WHERE id = ?', (job['sender_id'],))
+        pool = AccountPool([sender])
+        if pool.pick() is None:
+            # 这个账号不能用了（配额/冷却），换一个
+            replacement = pick_other_sender(campaign_id, exclude=sender['id'])
+            if replacement is None:
+                log('所有账号都不可用，等 60s')
+                time.sleep(60)
+                continue
+            db.update('jobs', job['id'], {'sender_id': replacement['id']})
+            continue
+
+        db.update('jobs', job['id'], {'status': 'sending'})
+        status, detail, new_refresh = send_one(
+            sender['email'], sender['client_id'], sender['refresh_token'],
+            job['to_email'], job['subject'], job['body'],
+            display_name=get_template_display_name(campaign_id))
+
+        # 关键：refresh_token 轮换必须回写
+        if new_refresh and new_refresh != sender['refresh_token']:
+            db.update('senders', sender['id'], {'refresh_token': new_refresh})
+
+        if status == SendResult.OK:
+            db.update('jobs', job['id'], {
+                'status': 'sent', 'sent_at': time.time(), 'error': ''})
+            pool.mark_sent(sender)
+            db.update('recipients', job['recipient_id'], {
+                'state': 'sent', 'last_sent_at': time.time(),
+                'send_count': sender['total_sent'] + 1})
+            db.update('campaigns', campaign_id, {'sent': campaign_['sent'] + 1})
+        elif status == SendResult.THROTTLED:
+            pool.mark_throttled(sender)
+            db.update('jobs', job['id'], {'status': 'queued'})   # 退回队列，换账号
+        elif status == SendResult.AUTH_FAILED:
+            pool.mark_dead(sender)
+            db.update('jobs', job['id'], {'status': 'queued'})
+        elif status == SendResult.REJECTED:
+            db.update('jobs', job['id'], {'status': 'failed', 'error': detail})
+            db.update('recipients', job['recipient_id'], {'state': 'failed'})
+        else:
+            attempts = job['attempts'] + 1
+            if attempts >= 3:
+                db.update('jobs', job['id'], {
+                    'status': 'failed', 'error': detail, 'attempts': attempts})
+            else:
+                db.update('jobs', job['id'], {
+                    'status': 'queued', 'attempts': attempts,
+                    'scheduled_at': time.time() + 60 * attempts})
+
+        write_event(job['id'], sender['id'], status, detail)
+        time.sleep(campaign['gap_seconds'])
+```
+
+### 17.4 断点续跑
+
+进程被杀后重启，**不能重复发已发的信**：
+
+```python
+def resume_campaign(campaign_id):
+    # sending 状态的 job 说明发到一半断了，结果未知 → 标记待确认
+    db.execute("""
+        UPDATE jobs SET status = 'queued', attempts = attempts + 1
+        WHERE campaign_id = ? AND status = 'sending'
+    """, (campaign_id,))
+    # 已 sent 的收件人不会再进 build_jobs（state != pending）
+```
+
+---
+
+## 18. API 设计
+
+REST + JSON，全部挂在 `/api/mailer/` 下。
+
+### 18.1 发件账号
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/senders` | 列表（含今日配额、状态、冷却剩余时间） |
+| `POST` | `/senders/import` | 批量导入 `email----password----clientId----refreshToken` |
+| `POST` | `/senders/{id}/verify` | 换票探活，返回 `ok` / 错误码 |
+| `PATCH` | `/senders/{id}` | 改 `day_quota` / `display_name` / `enabled` |
+| `DELETE` | `/senders/{id}` | 删除（有未完成 job 时拒绝） |
+| `POST` | `/senders/reset-daily` | 手动重置 `sent_today`（调试用） |
+
+### 18.2 收件人
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/recipients?state=&q=&page=` | 列表 + 分页 |
+| `POST` | `/recipients/import` | `{"text": "a@b.com\nc@d.com", "tags": "vip"}` |
+| `DELETE` | `/recipients/{id}` | 删除 |
+| `POST` | `/recipients/import-to-unsubscribe` | 加入退订黑名单 |
+
+### 18.3 模板
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/templates` | 列表 |
+| `POST` | `/templates` | 新建 |
+| `PATCH` | `/templates/{id}` | 修改 |
+| `POST` | `/templates/{id}/duplicate` | **复制**（返回新模板） |
+| `POST` | `/templates/{id}/preview` | 预览（传 `recipient_id` 可选） |
+| `DELETE` | `/templates/{id}` | 删除（被 campaign 引用时拒绝） |
+
+### 18.4 群发
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/campaigns` | 列表 |
+| `POST` | `/campaigns` | 创建（返回容量预估） |
+| `POST` | `/campaigns/{id}/start` | 开始（生成 job 队列） |
+| `POST` | `/campaigns/{id}/pause` | 暂停（不 kill 已发出去的） |
+| `POST` | `/campaigns/{id}/resume` | 继续 |
+| `POST` | `/campaigns/{id}/abort` | 终止（剩余 job 标记 `aborted`） |
+| `GET` | `/campaigns/{id}/jobs?status=` | 逐封日志 |
+| `GET` | `/campaigns/{id}/stats` | 实时统计（SSE 推送） |
+
+### 18.5 容量预估（界面必用）
+
+```http
+POST /api/mailer/campaigns/estimate
+Content-Type: application/json
+
+{
+  "template_id": 3,
+  "sender_ids": [1, 2],
+  "per_sender_cap": 4,
+  "recipient_count": 120
+}
+```
+
+```json
+{
+  "capacity_today": 8,
+  "days_needed": 15,
+  "per_sender": [
+    {"email": "aasxxx0471@hotmail.com", "quota": 4, "used": 1, "left": 3},
+    {"email": "sender003@hotmail.com", "quota": 4, "used": 0, "left": 4}
+  ],
+  "warnings": ["需要 15 天才能发完，要不要加账号？"]
+}
+```
+
+---
+
+## 19. 界面结构
+
+### 19.1 页面
+
+```
+┌─ 发件账号 ──────────────────────────────┐
+│  导入 / 状态 / 今日配额 / 探活 / 冷却中   │
+├─ 收件人 ────────────────────────────────┤
+│  导入 / 去重 / 标签 / 退订黑名单          │
+├─ 发件模板 ──────────────────────────────┤
+│  列表 / 新建 / 编辑 / 复制 / 预览         │
+├─ 群发 ──────────────────────────────────┤
+│  向导：收件人 → 发件账号 → 模板 → 配额     │
+│        → 容量预估 → 预览 → 开始           │
+└─ 发送日志 ──────────────────────────────┘
+   逐封：时间 / 收件人 / 发件账号 / 状态 / 错误
+```
+
+### 19.2 模板编辑页
+
+```
+┌──────────────────────────────────────────────┐
+│ 名称  [TokenAV 福利更新            ]          │
+│ 发件人 [TokenAV 团队              ]  ⓘ 显示名 │
+│ 格式   (●) 纯文本   ( ) HTML                  │
+│                                               │
+│ 主题  [TokenAV 近期福利更新，顺带说声抱歉与感谢]│
+│                                               │
+│ 正文  ┌──────────────────────────────────┐   │
+│       │ 您好，                            │   │
+│       │ 我们是 TokenAV（https://...）      │   │
+│       │ ...                              │   │
+│       └──────────────────────────────────┘   │
+│                                               │
+│ 变量：{{email}} {{name}} {{sender_name}} {{date}}│
+│                                               │
+│ ⚠ 主题含「测试」容易进垃圾箱                   │
+│                                               │
+│ [预览]  [复制此模板]  [保存]                   │
+└──────────────────────────────────────────────┘
+```
+
+### 19.3 群发向导
+
+```
+步骤 1/4 · 选收件人
+  ○ 全部待发（120）
+  ○ 按标签：[vip] [普通] [流失]
+  ☑ 排除 30 天内已发过的
+
+步骤 2/4 · 选发件账号
+  ☑ aasxxx0471@hotmail.com    今日 1/4   冷却中
+  ☑ sender003@hotmail.com   今日 0/4
+  ☐ sender005@hotmail.com    今日 4/4   已满
+
+  单个账号最多发：[4] 封
+
+步骤 3/4 · 选模板
+  [TokenAV 福利更新]  From: TokenAV 团队
+
+步骤 4/4 · 确认
+  ┌─────────────────────────────┐
+  │ 收件人    120 个             │
+  │ 发件账号  2 个（有效 1 个）   │
+  │ 日容量    4 封               │
+  │ 预计      30 天              │
+  │ ⚠ 时间较长，建议补充账号      │
+  └─────────────────────────────┘
+  [预览第一封]  [开始群发]
+```
+
+---
+
+## 20. 实现清单
+
+按依赖顺序，每条可独立验收：
+
+| # | 任务 | 验收 |
+|---|---|---|
+| 1 | SQLite schema + 迁移 | 建表成功，`CHECK` 生效 |
+| 2 | 发件账号导入 + 探活 | 50 个号全部 `verify` 通过 |
+| 3 | 收件人导入 + 去重 | 重复地址只留一个 |
+| 4 | 模板 CRUD + 复制 | 复制出 `X 副本`、`X 副本 2` |
+| 5 | 模板预览（iframe sandbox） | 带 `<script>` 的内容不执行 |
+| 6 | 发送前检查 | 主题含「测试」弹警告 |
+| 7 | 容量预估接口 | 120 收件人 / 2 账号 / 4 封 → 15 天 |
+| 8 | 队列生成 | 每个 job 只有 1 个收件人 |
+| 9 | 发送循环 | 按配额轮转，`To` 里只有一个地址 |
+| 10 | 限流处理 | 触发 `554` 的账号 24h 不再被选 |
+| 11 | 断点续跑 | 杀掉进程重启，不重复发 |
+| 12 | 实时进度（SSE） | 界面数字实时跳 |
+| 13 | HTML 模式 | 同时带 `text/plain` 降级 |
+| 14 | 退信识别 | 主题含 `Undeliverable` 的自动标 `bounced` |
+
+---
+
+## 21. 已知限制
+
+| 限制 | 数值 | 说明 |
+|---|---|---|
+| 单账号日发信 | 3–4 封 | 硬限制，`554` 拦不住 |
+| 50 账号总容量 | ~150 封/天 | 留 25% 余量 |
+| 发件地址 | 只能是 hotmail 账号本身 | 见 13.3，不能伪造 |
+| 加号别名 | 不能发信 | 只能收 |
+| token 有效期 | 1 小时 | 自动刷新 |
+
+**超过 500 封/天，必须换 ESP（12.3 节）。**
+
+---
+
+**文档结束。** 实现时遇到本文没覆盖的情况，按「先测再写规则」的原则补充，不要凭直觉加约束。
+
+产品层（13–21 章）的所有规则都可以在 `docs/` 下继续补，协议层（1–12 章）的结论有实测支撑，不要为了「最佳实践」改掉它。
+
+> 协议层规范见 [01-protocol.md](01-protocol.md)（0–12 章 + 附录）。
