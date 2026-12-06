@@ -259,6 +259,63 @@ export interface BulkResult {
   results: { id: number; ok: boolean; error?: string; data?: unknown }[]
 }
 
+export interface Sub2ApiSettings {
+  base_url: string
+  key_set: boolean
+  configured: boolean
+  last_sync_at: number
+  customers: number
+}
+
+export interface ExternalCustomer {
+  id: number
+  source: string
+  external_id: number
+  email: string
+  username: string
+  role: string
+  status: string
+  balance: number
+  frozen_balance: number
+  total_recharged: number
+  current_concurrency: number
+  last_active_at: number
+  last_used_at: number
+  created_at: number
+  updated_at: number
+  notes: string
+  synced_at: number
+  score: number
+  segment: string
+}
+
+export interface CustomerFilters {
+  q?: string
+  status?: string
+  role?: string
+  last_active_before?: number
+  last_used_before?: number
+  created_from?: number
+  created_to?: number
+  min_score?: number
+  max_score?: number
+}
+
+export interface CustomerList {
+  items: ExternalCustomer[]
+  total: number
+  page: number
+  page_size: number
+}
+
+export interface Sub2ApiImportResult {
+  total: number
+  added: number
+  skipped: number
+  group_added: number
+  group_skipped: number
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${BASE}${path}`, {
     ...init,
@@ -423,4 +480,47 @@ export const api = {
     request<CheckSentResult>(`/campaigns/${id}/check-sent`, { method: "POST" }),
   scanBounces: (id: number) =>
     request<BounceScanResult>(`/senders/${id}/scan-bounces`, { method: "POST" }),
+  sub2apiSettings: () =>
+    request<Sub2ApiSettings>("/integrations/sub2api"),
+  saveSub2apiSettings: (input: { base_url: string; api_key?: string }) =>
+    request<{ ok: boolean }>("/integrations/sub2api", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+  testSub2api: () =>
+    request<{ ok: boolean; total?: number; error?: string; detail?: string }>(
+      "/integrations/sub2api/test",
+      { method: "POST" },
+    ),
+  syncSub2api: () =>
+    request<{
+      ok: boolean
+      fetched?: number
+      truncated?: boolean
+      synced_at?: number
+      error?: string
+      detail?: string
+    }>("/integrations/sub2api/sync", { method: "POST" }),
+  sub2apiCustomers: (params: CustomerFilters & { page?: number; page_size?: number }) => {
+    const search = new URLSearchParams()
+    Object.entries(params).forEach(([key, value]) => {
+      if (value === undefined || value === null || value === "") return
+      if (typeof value === "number" && value === 0) return
+      search.set(key, String(value))
+    })
+    const suffix = search.toString()
+    return request<CustomerList>(
+      `/integrations/sub2api/customers${suffix ? `?${suffix}` : ""}`,
+    )
+  },
+  importSub2apiCustomers: (input: {
+    ids?: number[]
+    all?: boolean
+    group_id: number
+    filters?: CustomerFilters
+  }) =>
+    request<Sub2ApiImportResult>("/integrations/sub2api/import", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
 }

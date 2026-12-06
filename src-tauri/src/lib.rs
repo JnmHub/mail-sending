@@ -9,6 +9,7 @@ pub mod oauth;
 pub mod recipients;
 pub mod scheduler;
 pub mod smtp;
+pub mod sub2api;
 pub mod templates;
 pub mod tokens;
 pub mod verifier;

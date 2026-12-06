@@ -5,6 +5,7 @@ use crate::{
     },
     excel, imap_check, oauth, recipients, scheduler,
     smtp::{self, SendFailure, SendOutcome},
+    sub2api::{self, CustomerFilter},
     templates,
     tokens::{TokenCache, TokenError},
     verifier,
@@ -128,6 +129,26 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/mailer/campaigns/{id}/check-sent",
             post(check_campaign_sent),
+        )
+        .route(
+            "/api/mailer/integrations/sub2api",
+            get(sub2api_settings).put(save_sub2api_settings),
+        )
+        .route(
+            "/api/mailer/integrations/sub2api/test",
+            post(test_sub2api),
+        )
+        .route(
+            "/api/mailer/integrations/sub2api/sync",
+            post(sync_sub2api),
+        )
+        .route(
+            "/api/mailer/integrations/sub2api/customers",
+            get(list_sub2api_customers),
+        )
+        .route(
+            "/api/mailer/integrations/sub2api/import",
+            post(import_sub2api_customers),
         )
         .route(
             "/api/mailer/campaigns/{id}/stats/stream",
@@ -1230,6 +1251,287 @@ async fn abort_campaign(
         .set_campaign_status(id, "aborted")
         .map_err(ApiError::db)?;
     Ok(Json(json!({ "ok": true, "aborted": aborted })))
+}
+
+#[derive(Debug, Deserialize)]
+struct Sub2ApiSettingsBody {
+    base_url: String,
+    #[serde(default)]
+    api_key: String,
+}
+
+fn sub2api_config(state: &AppState) -> Result<(String, String), ApiError> {
+    let base_url = state
+        .db
+        .meta_get("sub2api_base_url")
+        .map_err(ApiError::db)?
+        .unwrap_or_default();
+    let api_key = state
+        .db
+        .meta_get("sub2api_admin_key")
+        .map_err(ApiError::db)?
+        .unwrap_or_default();
+    if base_url.is_empty() || api_key.is_empty() {
+        return Err(ApiError::bad(
+            "not_configured",
+            "请先填写 sub2api Base URL 和管理员 API Key",
+        ));
+    }
+    Ok((base_url, api_key))
+}
+
+async fn sub2api_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let base_url = state
+        .db
+        .meta_get("sub2api_base_url")
+        .map_err(ApiError::db)?
+        .unwrap_or_default();
+    let key = state
+        .db
+        .meta_get("sub2api_admin_key")
+        .map_err(ApiError::db)?
+        .unwrap_or_default();
+    let last_sync_at = state
+        .db
+        .meta_get("sub2api_last_sync")
+        .map_err(ApiError::db)?
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    Ok(Json(json!({
+        "base_url": base_url,
+        "key_set": !key.is_empty(),
+        "configured": !base_url.is_empty() && !key.is_empty(),
+        "last_sync_at": last_sync_at,
+        "customers": state.db.count_external_customers().map_err(ApiError::db)?,
+    })))
+}
+
+async fn save_sub2api_settings(
+    State(state): State<AppState>,
+    Json(body): Json<Sub2ApiSettingsBody>,
+) -> Result<Json<Value>, ApiError> {
+    let base_url = body.base_url.trim().trim_end_matches('/');
+    if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+        return Err(ApiError::bad(
+            "invalid_url",
+            "Base URL 必须以 http:// 或 https:// 开头",
+        ));
+    }
+    state
+        .db
+        .meta_set("sub2api_base_url", base_url)
+        .map_err(ApiError::db)?;
+    let api_key = body.api_key.trim();
+    if !api_key.is_empty() {
+        state
+            .db
+            .meta_set("sub2api_admin_key", api_key)
+            .map_err(ApiError::db)?;
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn test_sub2api(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let (base_url, api_key) = sub2api_config(&state)?;
+    match sub2api::test_connection(&state.http, &base_url, &api_key).await {
+        Ok(total) => Ok(Json(json!({ "ok": true, "total": total }))),
+        Err(detail) => Ok(Json(
+            json!({ "ok": false, "error": "request_failed", "detail": detail }),
+        )),
+    }
+}
+
+async fn sync_sub2api(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let (base_url, api_key) = sub2api_config(&state)?;
+    let (customers, truncated) =
+        match sub2api::fetch_all(&state.http, &base_url, &api_key).await {
+            Ok(value) => value,
+            Err(detail) => {
+                return Ok(Json(
+                    json!({ "ok": false, "error": "request_failed", "detail": detail }),
+                ))
+            }
+        };
+    if customers.is_empty() {
+        return Ok(Json(json!({
+            "ok": false,
+            "error": "empty",
+            "detail": "sub2api 返回 0 个用户，没有写入缓存",
+        })));
+    }
+    let synced_at = db::now();
+    state
+        .db
+        .upsert_external_customers(&customers, synced_at)
+        .map_err(ApiError::db)?;
+    state
+        .db
+        .meta_set("sub2api_last_sync", &synced_at.to_string())
+        .map_err(ApiError::db)?;
+    Ok(Json(json!({
+        "ok": true,
+        "fetched": customers.len(),
+        "truncated": truncated,
+        "synced_at": synced_at,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CustomerQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    last_active_before: f64,
+    #[serde(default)]
+    last_used_before: f64,
+    #[serde(default)]
+    created_from: f64,
+    #[serde(default)]
+    created_to: f64,
+    #[serde(default)]
+    min_score: Option<i32>,
+    #[serde(default)]
+    max_score: Option<i32>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+impl CustomerQuery {
+    fn filter(&self) -> CustomerFilter {
+        CustomerFilter {
+            q: self.q.clone(),
+            status: self.status.clone(),
+            role: self.role.clone(),
+            last_active_before: self.last_active_before,
+            last_used_before: self.last_used_before,
+            created_from: self.created_from,
+            created_to: self.created_to,
+            min_score: self.min_score,
+            max_score: self.max_score,
+        }
+    }
+}
+
+async fn list_sub2api_customers(
+    State(state): State<AppState>,
+    Query(query): Query<CustomerQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
+    let filter = query.filter();
+    let customers = state
+        .db
+        .list_external_customers(&filter)
+        .map_err(ApiError::db)?;
+    let now = db::now();
+    let min_score = filter.min_score.unwrap_or(0);
+    let max_score = filter.max_score.unwrap_or(100);
+    let mut scored: Vec<(i32, f64, Value)> = customers
+        .into_iter()
+        .filter_map(|customer| {
+            let score = sub2api::score(&customer, now);
+            if score.total < min_score || score.total > max_score {
+                return None;
+            }
+            let mut value = serde_json::to_value(&customer).ok()?;
+            value["score"] = json!(score.total);
+            value["segment"] = json!(score.segment);
+            Some((score.total, customer.last_active_at, value))
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let total = scored.len() as i64;
+    let offset = ((page - 1) * page_size) as usize;
+    let items: Vec<Value> = scored
+        .into_iter()
+        .skip(offset)
+        .take(page_size as usize)
+        .map(|(_, _, value)| value)
+        .collect();
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportCustomersBody {
+    #[serde(default)]
+    ids: Vec<i64>,
+    #[serde(default)]
+    all: bool,
+    group_id: i64,
+    #[serde(default)]
+    filters: Option<CustomerFilter>,
+}
+
+async fn import_sub2api_customers(
+    State(state): State<AppState>,
+    Json(body): Json<ImportCustomersBody>,
+) -> Result<Json<Value>, ApiError> {
+    if body.group_id <= 0
+        || state
+            .db
+            .group(body.group_id)
+            .map_err(ApiError::db)?
+            .is_none()
+    {
+        return Err(ApiError::bad("invalid_group", "目标分组不存在"));
+    }
+    let filter = body.filters.unwrap_or_default();
+    let mut customers = if !body.ids.is_empty() {
+        state
+            .db
+            .external_customers_by_ids(&body.ids)
+            .map_err(ApiError::db)?
+    } else if body.all {
+        state
+            .db
+            .list_external_customers(&filter)
+            .map_err(ApiError::db)?
+    } else {
+        return Err(ApiError::bad("empty", "没有选择客户"));
+    };
+    if body.all && body.ids.is_empty() {
+        let now = db::now();
+        let min_score = filter.min_score.unwrap_or(0);
+        let max_score = filter.max_score.unwrap_or(100);
+        customers.retain(|customer| {
+            let score = sub2api::score(customer, now).total;
+            score >= min_score && score <= max_score
+        });
+    }
+    if customers.is_empty() {
+        return Err(ApiError::bad("empty", "没有匹配的客户"));
+    }
+    let rows: Vec<recipients::RecipientInput> = customers
+        .into_iter()
+        .map(|customer| recipients::RecipientInput {
+            email: customer.email,
+            name: customer.username,
+            tags: "sub2api".to_string(),
+        })
+        .collect();
+    let stats = state
+        .db
+        .import_recipients(&rows, "sub2api", body.group_id)
+        .map_err(ApiError::db)?;
+    Ok(Json(json!({
+        "total": stats.total,
+        "added": stats.added,
+        "skipped": stats.skipped,
+        "group_added": stats.group_added,
+        "group_skipped": stats.group_skipped,
+    })))
 }
 
 #[derive(Debug, Deserialize)]

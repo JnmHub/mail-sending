@@ -1,4 +1,5 @@
 use crate::credentials::Credential;
+use crate::sub2api::{CustomerFilter, ExternalCustomer};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -202,6 +203,28 @@ fn campaign_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CampaignDto> {
     })
 }
 
+fn external_customer_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExternalCustomer> {
+    Ok(ExternalCustomer {
+        id: row.get(0)?,
+        source: row.get(1)?,
+        external_id: row.get(2)?,
+        email: row.get(3)?,
+        username: row.get(4)?,
+        role: row.get(5)?,
+        status: row.get(6)?,
+        balance: row.get(7)?,
+        frozen_balance: row.get(8)?,
+        total_recharged: row.get(9)?,
+        current_concurrency: row.get(10)?,
+        last_active_at: row.get(11)?,
+        last_used_at: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
+        notes: row.get(15)?,
+        synced_at: row.get(16)?,
+    })
+}
+
 fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobDto> {
     Ok(JobDto {
         id: row.get(0)?,
@@ -277,6 +300,11 @@ impl Db {
         if version < 6 {
             conn.execute_batch(include_str!("../migrations/006_recipient_groups.sql"))?;
             conn.execute_batch("PRAGMA user_version = 6;")?;
+            version = 6;
+        }
+        if version < 7 {
+            conn.execute_batch(include_str!("../migrations/007_external_customers.sql"))?;
+            conn.execute_batch("PRAGMA user_version = 7;")?;
         }
         drop(conn);
         // 上次进程中断时 status=sending 的 job 结果未知，按 §17.4 退回队列（Q5）。
@@ -1498,6 +1526,149 @@ impl Db {
                 created_at: row.get(8)?,
             })
         })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn meta_get(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.open()?;
+        Ok(conn
+            .query_row("SELECT value FROM app_meta WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn meta_set(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "INSERT INTO app_meta(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_external_customers(
+        &self,
+        customers: &[ExternalCustomer],
+        synced_at: f64,
+    ) -> anyhow::Result<usize> {
+        let mut conn = self.open()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO external_customers
+                 (source, external_id, email, username, role, status, balance, frozen_balance,
+                  total_recharged, current_concurrency, last_active_at, last_used_at, created_at,
+                  updated_at, notes, synced_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 ON CONFLICT(source, external_id) DO UPDATE SET
+                   email = excluded.email,
+                   username = excluded.username,
+                   role = excluded.role,
+                   status = excluded.status,
+                   balance = excluded.balance,
+                   frozen_balance = excluded.frozen_balance,
+                   total_recharged = excluded.total_recharged,
+                   current_concurrency = excluded.current_concurrency,
+                   last_active_at = excluded.last_active_at,
+                   last_used_at = excluded.last_used_at,
+                   created_at = excluded.created_at,
+                   updated_at = excluded.updated_at,
+                   notes = excluded.notes,
+                   synced_at = excluded.synced_at",
+            )?;
+            for customer in customers {
+                stmt.execute(params![
+                    "sub2api",
+                    customer.external_id,
+                    customer.email,
+                    customer.username,
+                    customer.role,
+                    customer.status,
+                    customer.balance,
+                    customer.frozen_balance,
+                    customer.total_recharged,
+                    customer.current_concurrency,
+                    customer.last_active_at,
+                    customer.last_used_at,
+                    customer.created_at,
+                    customer.updated_at,
+                    customer.notes,
+                    synced_at
+                ])?;
+            }
+        }
+        // 全量同步后，把本次没出现的用户清掉
+        tx.execute(
+            "DELETE FROM external_customers WHERE source = 'sub2api' AND synced_at < ?1",
+            [synced_at],
+        )?;
+        tx.commit()?;
+        Ok(customers.len())
+    }
+
+    pub fn count_external_customers(&self) -> anyhow::Result<i64> {
+        let conn = self.open()?;
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM external_customers WHERE source = 'sub2api'",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn list_external_customers(
+        &self,
+        filter: &CustomerFilter,
+    ) -> anyhow::Result<Vec<ExternalCustomer>> {
+        let conn = self.open()?;
+        let query = filter.q.trim();
+        let mut stmt = conn.prepare(
+            "SELECT id, source, external_id, email, username, role, status, balance,
+                    frozen_balance, total_recharged, current_concurrency, last_active_at,
+                    last_used_at, created_at, updated_at, notes, synced_at
+             FROM external_customers
+             WHERE source = 'sub2api'
+               AND (?1 = '' OR email LIKE '%' || ?1 || '%' OR username LIKE '%' || ?1 || '%')
+               AND (?2 = '' OR status = ?2)
+               AND (?3 = '' OR role = ?3)
+               AND (?4 = 0 OR last_active_at = 0 OR last_active_at < ?4)
+               AND (?5 = 0 OR last_used_at = 0 OR last_used_at < ?5)
+               AND (?6 = 0 OR created_at >= ?6)
+               AND (?7 = 0 OR created_at <= ?7)
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                query,
+                filter.status.trim(),
+                filter.role.trim(),
+                filter.last_active_before,
+                filter.last_used_before,
+                filter.created_from,
+                filter.created_to
+            ],
+            external_customer_from_row,
+        )?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn external_customers_by_ids(&self, ids: &[i64]) -> anyhow::Result<Vec<ExternalCustomer>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.open()?;
+        let placeholders = std::iter::repeat("?")
+            .take(ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, source, external_id, email, username, role, status, balance,
+                    frozen_balance, total_recharged, current_concurrency, last_active_at,
+                    last_used_at, created_at, updated_at, notes, synced_at
+             FROM external_customers WHERE id IN ({placeholders})"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(ids), external_customer_from_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 

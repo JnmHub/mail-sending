@@ -218,6 +218,41 @@ CREATE TABLE events (
 );
 ```
 
+### 14.7 外部客户缓存 `external_customers`
+
+从 sub2api 管理员 API 拉取后本地缓存，用于活跃度评分、筛选和导入收件人分组。
+
+```sql
+CREATE TABLE external_customers (
+  id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+  source              TEXT    NOT NULL DEFAULT 'sub2api',
+  external_id         INTEGER NOT NULL,          -- sub2api 用户 ID
+  email               TEXT    NOT NULL,          -- 小写归一
+  username            TEXT    NOT NULL DEFAULT '',
+  role                TEXT    NOT NULL DEFAULT '',
+  status              TEXT    NOT NULL DEFAULT '', -- active | disabled ...
+  balance             REAL    NOT NULL DEFAULT 0,
+  frozen_balance      REAL    NOT NULL DEFAULT 0,
+  total_recharged     REAL    NOT NULL DEFAULT 0,
+  current_concurrency INTEGER NOT NULL DEFAULT 0,
+  last_active_at      REAL    NOT NULL DEFAULT 0, -- 最后活跃（站内活动）
+  last_used_at        REAL    NOT NULL DEFAULT 0, -- 最后使用（API 调用）
+  created_at          REAL    NOT NULL DEFAULT 0, -- 注册时间
+  updated_at          REAL    NOT NULL DEFAULT 0,
+  notes               TEXT    NOT NULL DEFAULT '',
+  synced_at           REAL    NOT NULL,
+  UNIQUE(source, external_id)
+);
+
+CREATE INDEX idx_external_email  ON external_customers(email);
+CREATE INDEX idx_external_active ON external_customers(last_active_at, last_used_at);
+```
+
+- **全量快照**：每次同步成功后，删除 `synced_at` 早于本次的 `source='sub2api'` 记录；即 sub2api 已删除的用户本地也会消失。
+- **不进入发信链路**：缓存只用于筛选；真正群发前必须显式导入到某个收件人分组（写入 `recipients` + `recipient_group_members`）。
+- **配置存储**：`app_meta.sub2api_base_url` / `sub2api_admin_key` / `sub2api_last_sync`，仅本机明文保存。
+
+
 ---
 
 ## 15. 核心业务规则（不变量）
@@ -237,6 +272,9 @@ CREATE TABLE events (
 | R9 | **同一收件人 N 天内不重复发** | 骚扰投诉 |
 | R10 | **`refresh_token` 轮换立即落盘** | 第二天全池失效 |
 | R11 | **每日 0 点（本地时区）重置 `sent_today`** | 配额算错 |
+| R12 | **外部客户按 `(source, external_id)` 幂等缓存；同步是覆盖式全量快照** | 重复客户 / 已删客户残留 |
+| R13 | **活跃评分满分 100，停用账号 0 分；评分只影响筛选，不绕过 R1–R11** | 评分越权改变发信规则 |
+| R14 | **外部客户必须显式导入分组后才可进入群发** | 未确认名单被误发 |
 
 ### 15.1 配额的两个层级
 
@@ -634,6 +672,41 @@ Content-Type: application/json
 }
 ```
 
+### 18.6 外部客户（sub2api）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/integrations/sub2api` | 返回 `{base_url, key_set, configured, last_sync_at, customers}`（不回传 API Key） |
+| `PUT` | `/integrations/sub2api` | `{base_url, api_key?}`；`api_key` 留空表示不修改 |
+| `POST` | `/integrations/sub2api/test` | 拉 1 页验证连接，返回 `{ok, total}` |
+| `POST` | `/integrations/sub2api/sync` | 全量分页拉取并覆盖缓存（单页 100，最多 200 页） |
+| `GET` | `/integrations/sub2api/customers` | 筛选 + 分页：`q / status / role / last_active_before / last_used_before / created_from / created_to / min_score / max_score / page / page_size` |
+| `POST` | `/integrations/sub2api/import` | `{ids[] \| all, group_id, filters?}`；写入收件人与分组 |
+
+上游只读接口：`GET <base_url>/api/v1/admin/users?page=&page_size=100`，鉴权头 `x-api-key: <admin-api-key>`；
+响应 `{code:0, data:{items[], total, page, page_size, pages}}`，时间字段为 RFC 3339。
+
+**时间筛选语义**（Unix 秒，0 表示不限）：
+
+- `last_active_before` / `last_used_before`：`last_*_at = 0`（从未活跃/使用）或 `< 阈值`，即「N 天没动过」。
+- `created_from` / `created_to`：注册时间闭区间。
+- `min_score` / `max_score`：评分区间，默认 `0–100`。
+
+**活跃评分（满分 100）**：
+
+| 维度 | 分值 | 规则 |
+|---|---|---|
+| 最后活跃 | 45 | ≤3 天 45；≤7 天 37；≤30 天 25；≤90 天 12；≤180 天 5；更久 0 |
+| 最后使用 | 30 | ≤3 天 30；≤7 天 26；≤30 天 17；≤90 天 8；更久 0 |
+| 注册时长 | 10 | ≤30 天 10；≤90 天 7；≤365 天 4；更久 2 |
+| 余额 | 5 | `balance > 0` |
+| 充值记录 | 5 | `total_recharged > 0` |
+| 实时并发 | 5 | `current_concurrency > 0` |
+
+`status != 'active'` 直接 0 分并标记「已停用」。分层：高活跃 80–100、活跃 60–79、一般 40–59、沉睡 20–39、流失 0–19。
+
+**筛选 → 群发流程**：同步缓存 → 按时间/评分筛选 → 勾选或「全部筛选结果」导入目标分组 → 在群发任务中选择该分组。
+
 ---
 
 ## 19. 界面结构
@@ -645,6 +718,9 @@ Content-Type: application/json
 │  导入 / 状态 / 今日配额 / 探活 / 冷却中   │
 ├─ 收件人 ────────────────────────────────┤
 │  导入 / 去重 / 标签 / 退订黑名单          │
+├─ 外部客户 ──────────────────────────────┤
+│  sub2api 连接 / 同步 / 活跃评分 / 时间筛选 │
+│  → 勾选或按筛选结果导入收件人分组          │
 ├─ 发件模板 ──────────────────────────────┤
 │  列表 / 新建 / 编辑 / 复制 / 预览         │
 ├─ 群发 ──────────────────────────────────┤
@@ -707,6 +783,26 @@ Content-Type: application/json
   [预览第一封]  [开始群发]
 ```
 
+### 19.4 外部客户页
+
+```
+┌─ 连接 sub2api ─────────────────────────────────┐
+│ Base URL [https://sub2api.example.com       ]  │
+│ API Key  [••••••（已保存，留空不修改）      ]  │
+│ [保存] [测试连接]   本地缓存 120 · 最近同步 …  │
+├─ 筛选与评分 ───────────────────────────────────┤
+│ 搜索 [邮箱/用户名]  状态 [正常▾]  最低评分 [60] │
+│ 最后活跃早于 [30] 天   最后使用早于 [15] 天     │
+│ 注册时间 [起] – [止]   [查询] [重置]           │
+├─ 客户列表 ─────────────────────────────────────┤
+│ ☐ 邮箱 / 用户名   评分  最后活跃  最后使用  注册 │
+│ ☐ mock@example    82 高活跃  …      …       …  │
+│ …                                              │
+│ [目标分组▾] [全部筛选结果入组]   ← 分页 →       │
+└────────────────────────────────────────────────┘
+勾选后出现批量条：[目标分组▾] [加入所选到分组] [清除]
+```
+
 ---
 
 ## 20. 实现清单
@@ -729,6 +825,9 @@ Content-Type: application/json
 | 12 | 实时进度（SSE） | 界面数字实时跳 |
 | 13 | HTML 模式 | 同时带 `text/plain` 降级 |
 | 14 | 退信识别 | 主题含 `Undeliverable` 的自动标 `bounced` |
+| 15 | sub2api 客户同步 | 管理员 Key 分页拉取并本地缓存 |
+| 16 | 活跃评分与筛选 | 按最后活跃/使用/注册时间/评分筛出目标客户 |
+| 17 | 外部客户导入分组 | 勾选或全部筛选结果一键进入收件人分组 |
 
 ---
 

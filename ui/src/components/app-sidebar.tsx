@@ -4,6 +4,7 @@ import {
   Mail,
   ScrollText,
   Send,
+  UserRoundSearch,
   Users,
 } from "lucide-react"
 import {
@@ -24,6 +25,7 @@ import {
 export const NAV_ITEMS = [
   { key: "senders", title: "发件账号", icon: Users },
   { key: "recipients", title: "收件人", icon: Contact },
+  { key: "customers", title: "外部客户", icon: UserRoundSearch },
   { key: "templates", title: "发件模板", icon: LayoutTemplate },
   { key: "campaigns", title: "群发任务", icon: Send },
   { key: "logs", title: "发送日志", icon: ScrollText },

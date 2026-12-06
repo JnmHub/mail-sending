@@ -32,7 +32,8 @@
 |---|---|---|---|
 | 配置/路径 | `config.rs` | ✅ | 数据目录、端口、凭据解析顺序 |
 | 凭据解析 | `credentials.rs` | ✅ | 4 字段校验、逐行报告 |
-| 持久化 | `db.rs` + `migrations/` | ✅ | schema v6、WAL、`CHECK`、跨日重置 |
+| 持久化 | `db.rs` + `migrations/` | ✅ | schema v7、WAL、`CHECK`、跨日重置 |
+| 外部客户 | `sub2api.rs` | ✅ | 管理员 API Key、分页拉取、活跃评分、时间筛选 |
 | 换票 + 缓存 | `oauth.rs` + `tokens.rs` | ✅ | `consumers` 端点、5 分钟提前量缓存 |
 | SMTP 投递 | `smtp.rs` | ✅ | lettre + STARTTLS + 显式 XOAUTH2 + 单收件人 |
 | 收件人 | `recipients.rs` + `excel.rs` | ✅ | 文本/CSV/Excel 导入、分组、全局去重、退订 |
@@ -40,13 +41,13 @@
 | 队列生成 | `campaigns.rs` | ✅ | 容量预估、按收件人摊平成单地址 job |
 | 调度 | `scheduler.rs` | ✅ | 全局单 worker、配额/冷却/间隔、暂停/终止 |
 | API | `api.rs` | ✅ | 账号/收件人/模板/群发/SSE |
-| GUI | `ui/`（React + shadcn） | ✅ | 五个页面全部可用 |
+| GUI | `ui/`（React + shadcn） | ✅ | 六个页面全部可用 |
 | Verifier | `imap_check.rs` + `verifier.rs` | ✅ | 自动/手动 Sent 核对 + 中英文退信扫描 |
 
 ### 2.1 状态与持久化
 
 - **进程内缓存**：access_token 按 `(sender_id, scope)` 缓存（SMTP / IMAP 分开），提前 5 分钟刷新；发送与核对各用各的 scope。
-- **落盘唯一事实**：`senders`、`recipients`、`templates`、`campaigns`、`jobs`、`events`；`app_meta` 只存跨日重置日期。
+- **落盘唯一事实**：`senders`、`recipients`、`templates`、`campaigns`、`jobs`、`events`、`external_customers`；`app_meta` 只存跨日重置日期与 sub2api 连接配置。
 - **refresh_token 回写**：发送前后任何一次换票，只要返回新值就立即更新 `senders.refresh_token`，并与内存缓存同步（R10）。
 - **单写者**：SQLite 只开一个写连接 / 一个写任务，避免 `database is locked`；读连接可并发（WAL）。
 - **当前实现**：每个请求短连接，`busy_timeout=5s`；后续接入队列时改为单写线程 + 通道。
@@ -122,6 +123,11 @@
 | `GET` | `/api/mailer/campaigns/{id}/stats` | 统计快照 |
 | `GET` | `/api/mailer/campaigns/{id}/stats/stream` | **SSE**，每秒推送 `stats` 事件 |
 | `POST` | `/api/mailer/campaigns/{id}/check-sent` | IMAP 核对最近 10 封未核对的 sent job |
+| `GET/PUT` | `/api/mailer/integrations/sub2api` | 读取/保存 Base URL + 管理员 API Key（Key 不回传） |
+| `POST` | `/api/mailer/integrations/sub2api/test` | 拉 1 页验证连接，返回用户总数 |
+| `POST` | `/api/mailer/integrations/sub2api/sync` | 全量分页拉取并覆盖缓存 |
+| `GET` | `/api/mailer/integrations/sub2api/customers` | 时间/评分/状态筛选 + 分页 |
+| `POST` | `/api/mailer/integrations/sub2api/import` | 勾选或全部筛选结果导入收件人分组 |
 
 `test-send` 请求体：`{to, subject, text, html?, display_name?}`。`text` 始终必填；`html` 存在时
 邮件为 `multipart/alternative`（§16.1）。返回 `{ok, message_id, warnings}`，业务失败也返回 200。
@@ -168,6 +174,20 @@
   找不到表头时选前 50 行里有效邮箱最多的列。实测 `主站用户7天活跃统计_*.xlsx` 读取 Sheet2 的 1177 个邮箱。
 - 导入目标必须是分组；老数据迁移时自动建立「默认分组」并放入已有收件人。
 - 群发任务新增 `group_id`，建队列时只取该分组的 `pending/failed` 且 30 天内未发送的收件人。
+
+### 2.9 sub2api 外部客户（v0.4）
+
+- **上游**：`GET <base_url>/api/v1/admin/users?page=&page_size=100`，请求头 `x-api-key: <admin-api-key>`；
+  响应 `{code, message, data:{items, total, page, page_size, pages}}`。时间字段为 RFC 3339，落库转 Unix 秒。
+- **配置**：`app_meta` 存 `sub2api_base_url`、`sub2api_admin_key`、`sub2api_last_sync`；接口只回 `key_set`，不回明文。
+- **缓存**：`external_customers` 按 `(source, external_id)` upsert；同步完成后删除本次未出现的记录。
+  单页 100、最多 200 页（2 万用户），超过标记 `truncated`。
+- **评分**：最后活跃 45 + 最后使用 30 + 注册时长 10 + 余额 5 + 充值 5 + 实时并发 5；
+  `status != active` 记 0 分。分层阈值见 spec §18.6。
+- **导入**：只把邮箱/用户名写入 `recipients` 并加入目标分组；不修改缓存，也不直接生成 job。
+  是否群发仍由用户在选择分组后显式创建任务决定。
+- **实测**：本机 mock sub2api（120 用户、分页、401 鉴权）完成 连接→同步→筛选→入组 全链路；
+  60 分以上 13 人；勾选 2 人导入「默认分组」返回 `added=2, group_added=2`。
 
 ## 3. 关键流程
 

@@ -1,6 +1,6 @@
 # 验收清单
 
-> 状态：**骨架项已完成，发信链路未开始**。
+> 状态：**v0.3 群发闭环、v0.4 外部客户对接已完成；协议层人工收件箱确认待补**。
 > 按 [spec/02-product.md §20](spec/02-product.md#20-实现清单) 与 [spec/01-protocol.md §10](spec/01-protocol.md#10-验收清单) 整理。
 > 每完成一项，改成 `[x]` 并补上日期、命令/证据。
 
@@ -77,6 +77,9 @@
 | 20 | 收件人多选 | 分组/退订/删除/复制邮箱 | [x] 批量入组 2 个、移出成功 |
 | 21 | 模板多选 | 批量复制/删除 | [x] 复制后删除副本成功 |
 | 22 | 群发任务多选 | 批量开始/暂停/终止 | [x] done 任务正确返回失败原因 |
+| 23 | sub2api 连接与同步 | 管理员 Key 分页拉取并缓存 | [x] mock 120 用户一次同步完成；错误 Key 返回 401 提示 |
+| 24 | 活跃评分与时间筛选 | 按最后活跃/使用/注册时间筛出目标 | [x] 60 分以上 13 人；30 天未活跃 + 15 天未使用 + 注册区间组合筛选生效 |
+| 25 | 外部客户导入分组 | 勾选或全部筛选结果一键入组 | [x] 勾选 2 人 → `added=2, group_added=2`；全部筛选结果按评分过滤 |
 
 ## D. 业务不变量测试（对应 §15 R1–R11）
 
@@ -93,13 +96,16 @@
 | R9 N 天去重 | 刚发过的收件人不进入新队列 | [x] `eligible_recipients` 过滤 30 天 + 在队 job |
 | R10 refresh_token 回写 | 模拟轮换，断言数据库已更新 | [x] 单测覆盖 |
 | R11 跨日重置 | 伪造日期，断言 `sent_today = 0` | [x] `reset_daily` 单测 |
+| R12 外部客户幂等缓存 | 同 ID 重复同步不产生重复行；删除用户后同步应消失 | [x] `UNIQUE(source, external_id)` + 同步后按 `synced_at` 清理 |
+| R13 评分不越权 | 停用账号 0 分；评分只影响列表筛选 | [x] `sub2api::score` 单测（高活跃 100、停用 0） |
+| R14 必须显式入组 | 仅同步缓存不会进入群发候选 | [x] 群发按 `group_id` 取人；导入接口是唯一入口 |
 
 ## E. 代码骨架验收（v0.3）
 
 | 检查 | 命令 | 状态 |
 |---|---|---|
 | 前端类型检查 + 构建 | `cd ui && npm run build` | [x] 通过 |
-| `cargo test`（健壮性） | `cargo test` | [x] 34 passed（含 Excel/自动核对/中英文退信） |
+| `cargo test`（健壮性） | `cargo test` | [x] 37 passed（含 Excel/自动核对/中英文退信/sub2api 评分） |
 | 无头 API | `MAILER_NO_WINDOW=1 cargo run` 后 `curl /api/mailer/health` | [x] 通过（端口 17395） |
 | 导入 50 个账号 | 前端「导入账号」或 POST `/senders/import` | [x] 新增 50、重复导入 50 条全部跳过 |
 | 单个账号换票 | POST `/senders/{id}/verify` | [x] 49/50 通过；#1 AADSTS70000 |
@@ -121,8 +127,11 @@
 | 554 真实触发 | 账号 2 当天第 5 封 | [x] `OutboundSpamException` → `throttled`，预检直接拒绝 |
 | 关闭到托盘 | 向窗口发 WM_CLOSE | [x] `IsWindowVisible=false`，进程与 API 继续 |
 | 自定义标题栏 | `decorations=false` + 前端 TitleBar | [x] 拖动区/最小化/最大化/关闭；`WS_THICKFRAME` 可缩放 |
-| NSIS 安装包 | `npm run desktop:build` | [x] 4.70 MiB，`target/release/bundle/nsis/` |
-| 五个页面 | 浏览器实测 | [x] 账号/收件人/模板/群发/日志均可导航 |
+| NSIS 安装包 | `npm run desktop:build` | [x] 5.09 MiB，`target/release/bundle/nsis/` |
+| 六个页面 | 浏览器实测 | [x] 账号/收件人/外部客户/模板/群发/日志均可导航 |
+| sub2api 接口 | `PUT/GET /integrations/sub2api`、`/test`、`/sync` | [x] 保存配置、测试连接 total=120、同步 120 条 |
+| sub2api 筛选 | `GET /integrations/sub2api/customers` | [x] status+时间区间+min_score 返回 13 人，按评分降序 |
+| sub2api 入组 | `POST /integrations/sub2api/import` | [x] 2 人新增并进入「默认分组」，分组计数 0→2 |
 | Tauri 窗口 | `cargo run` | [x] 1280×820，shadcn 界面渲染正常 |
 | 生产构建 | `npm run desktop:build -- --no-bundle` | [x] 嵌入 `ui/dist`，`custom-protocol` 生效 |
 
@@ -162,4 +171,10 @@
 | 2026-12-06 | 10 封长跑 | 通过 | 任务 3：10 个账号各 1 封，10/10 sent、0 failed、任务 `done`，各账号 `sent_today=1` |
 | 2026-12-06 | 554 真实触发 | 通过 | 账号 2 第 5 封返回 `554 ... OutboundSpamException`；状态 `throttled`、冷却 86399s、`last_error` 落库 |
 | 2026-12-06 | 冷却预检 | 通过 | 冷却中再次 `test-send` 返回 `throttled`，未发起 SMTP |
+| 2026-12-06 | sub2api 同步 | 通过 | 本地 mock（120 用户、2 页）`/test` → total=120；`/sync` → fetched=120、truncated=false |
+| 2026-12-06 | sub2api 鉴权 | 通过 | 错误 `x-api-key` 返回 401，前端提示「管理员 API Key 无效或无权限」 |
+| 2026-12-06 | sub2api 筛选 | 通过 | 正常 + 30 天未活跃 + 15 天未使用 + 注册 400 天内 + 评分≥40 → 1 人；仅评分≥60 → 13 人 |
+| 2026-12-06 | sub2api 入组 | 通过 | 勾选 2 人导入默认分组，返回 `added=2, group_added=2`；分组计数 2 |
+| 2026-12-06 | 外部客户页 UI | 通过 | 连接卡/筛选区/评分徽章/分页/批量条渲染正常；`npm run build` 通过 |
+| 2026-12-06 | 含外部客户的生产构建 | 通过 | release 42.25s；`mail-sending_0.3.0_x64-setup.exe` 5.09 MiB，已嵌入最新 `ui/dist` |
 

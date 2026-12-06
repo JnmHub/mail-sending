@@ -25,6 +25,7 @@ import { SenderEditDialog } from "@/components/senders/sender-edit-dialog"
 import { SenderSendDialog } from "@/components/senders/send-dialog"
 import { SenderTable } from "@/components/senders/sender-table"
 import { CampaignsPage } from "@/pages/campaigns-page"
+import { CustomersPage } from "@/pages/customers-page"
 import { LogsPage } from "@/pages/logs-page"
 import { RecipientsPage } from "@/pages/recipients-page"
 import { TemplatesPage } from "@/pages/templates-page"
@@ -342,6 +343,8 @@ export default function App() {
         <SidebarInset className="min-h-0 min-w-0 overflow-hidden">
           {page === "recipients" ? (
             <RecipientsPage />
+          ) : page === "customers" ? (
+            <CustomersPage />
           ) : page === "templates" ? (
             <TemplatesPage />
           ) : page === "campaigns" ? (
