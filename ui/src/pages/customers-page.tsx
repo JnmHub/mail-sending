@@ -460,11 +460,10 @@ export function CustomersPage() {
                   : "评分满分 100；条件可组合，0 表示不限制。"}
               </SheetDescription>
             </SheetHeader>
-            <div className="flex-1 overflow-y-auto px-4 pb-4">
+            <div className="flex-1 overflow-y-auto px-4 pt-2 pb-4">
         {panel === "settings" ? (
-        <Card className="border-0 shadow-none">
-          <CardContent className="space-y-4 px-0">
-            <div className="grid gap-3">
+        <div className="space-y-4">
+            <div className="grid gap-4">
               <div className="grid gap-2">
                 <Label htmlFor="sub2api-base">Base URL</Label>
                 <Input
@@ -486,7 +485,7 @@ export function CustomersPage() {
                   }
                 />
               </div>
-              <div className="flex items-end gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Button
                   variant="outline"
                   disabled={saving}
@@ -526,13 +525,11 @@ export function CustomersPage() {
               上游已缓存：邮箱、用户名、角色、状态、余额、冻结余额、累计充值、实时并发、
               最后活跃/使用时间、注册/更新时间、备注。订阅与 API Key 用量需额外接口，当前未接入。
             </p>
-          </CardContent>
-        </Card>
+        </div>
         ) : null}
 
         {panel === "filters" ? (
-        <Card className="border-0 shadow-none">
-          <CardContent className="space-y-3 px-0">
+        <div className="space-y-4">
             <p className="text-xs text-muted-foreground">
               评分满分 100：最后活跃 45 + 最后使用 30 + 注册时长 10 + 余额 5 +
               充值记录 5 + 实时并发 5。停用账号记 0 分；从未活跃/使用的客户也会计入时间筛选。
@@ -629,8 +626,7 @@ export function CustomersPage() {
                 </Button>
               </div>
             </div>
-          </CardContent>
-        </Card>
+        </div>
         ) : null}
             </div>
           </SheetContent>
