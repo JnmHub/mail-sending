@@ -649,9 +649,13 @@ export function CustomersPage() {
               </div>
             ) : (
               <>
-                <Table>
-                  <TableHeader>
-                    <TableRow>
+                <div className="max-h-[60vh] overflow-auto rounded-md border">
+                  <Table
+                    containerClassName="overflow-visible"
+                    className="min-w-[1080px]"
+                  >
+                    <TableHeader className="[&_th]:sticky [&_th]:top-0 [&_th]:z-10 [&_th]:bg-card">
+                      <TableRow>
                       <TableHead className="w-10">
                         <Checkbox
                           checked={selectAllState}
@@ -738,6 +742,7 @@ export function CustomersPage() {
                     ))}
                   </TableBody>
                 </Table>
+                </div>
                 {items.length === 0 && loading ? (
                   <div className="flex items-center justify-center gap-2 py-10 text-sm text-muted-foreground">
                     <LoaderCircle className="animate-spin" />
