@@ -134,7 +134,7 @@
 | 554 真实触发 | 账号 2 当天第 5 封 | [x] `OutboundSpamException` → `throttled`，预检直接拒绝 |
 | 关闭到托盘 | 向窗口发 WM_CLOSE | [x] `IsWindowVisible=false`，进程与 API 继续 |
 | 自定义标题栏 | `decorations=false` + 前端 TitleBar | [x] 拖动区/最小化/最大化/关闭；`WS_THICKFRAME` 可缩放 |
-| NSIS 安装包 | `npm run desktop:build` | [x] 5.13 MiB，`target/release/bundle/nsis/` |
+| NSIS 安装包 | `npm run desktop:build` | [x] 5.14 MiB，`target/release/bundle/nsis/` |
 | 七个页面 | 浏览器实测 | [x] 账号/收件人/外部客户/模板/优惠券/群发/日志均可导航 |
 | sub2api 接口 | `PUT/GET /integrations/sub2api`、`/test`、`/sync` | [x] 保存配置、测试连接 total=120、同步 120 条 |
 | sub2api 筛选 | `GET /integrations/sub2api/customers` | [x] status+时间区间+min_score 返回 13 人，按评分降序 |
@@ -199,4 +199,6 @@
 | 2026-12-06 | 提示手动关闭 | 通过 | Toaster 开启 `closeButton`；toast 内出现 `Close toast` 按钮 |
 | 2026-12-06 | 客户列表滚动 | 通过 | 容器 `scrollHeight 2679 > clientHeight 403`，`scrollTop` 可到 600；表头吸顶；横向 `scrollWidth 1080` |
 | 2026-12-06 | 客户列表排序 | 通过 | 点击「余额/充值」列头：降序首行 10.00，再点升序首行 0.00；邮箱、时间、评分排序 API 验证通过 |
+| 2026-12-06 | 客户页抽屉与分页 | 通过 | 连接/筛选移入右侧抽屉；列表卡片填满高度，分页固定底部且第 2 页可翻；980px 最小列宽下全部列可见 |
+| 2026-12-06 | 客户页布局生产构建 | 通过 | 抽屉/分页/排序构建入包；`mail-sending_0.3.0_x64-setup.exe` 5.14 MiB |
 

@@ -11,6 +11,7 @@ import {
   PlugZap,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   UserRoundSearch,
   Users,
 } from "lucide-react"
@@ -43,6 +44,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet"
 import {
   Table,
   TableBody,
@@ -87,6 +95,7 @@ export function CustomersPage() {
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
   const [syncing, setSyncing] = useState(false)
+  const [panel, setPanel] = useState<"filters" | "settings" | null>(null)
 
   const [data, setData] = useState<CustomerList | null>(null)
   const [loading, setLoading] = useState(true)
@@ -192,6 +201,7 @@ export function CustomersPage() {
   function applyFilters() {
     setPage(1)
     setReloadKey((key) => key + 1)
+    setPanel(null)
   }
 
   function resetFilters() {
@@ -397,6 +407,22 @@ export function CustomersPage() {
         <Button
           size="sm"
           variant="outline"
+          onClick={() => setPanel("filters")}
+        >
+          <SlidersHorizontal />
+          筛选/评分
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => setPanel("settings")}
+        >
+          <PlugZap />
+          连接设置
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
           disabled={syncing || !settings?.configured}
           onClick={() => void syncNow()}
         >
@@ -405,7 +431,7 @@ export function CustomersPage() {
         </Button>
       </header>
 
-      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4 lg:p-6">
+      <div className="flex min-h-0 flex-1 flex-col gap-3 p-4 lg:p-6">
         {error ? (
           <Alert variant="destructive">
             <CircleAlert />
@@ -414,15 +440,31 @@ export function CustomersPage() {
           </Alert>
         ) : null}
 
-        <Card className="shrink-0">
-          <CardHeader>
-            <CardTitle>连接 sub2api</CardTitle>
-            <CardDescription>
-              使用管理员 API Key 拉取用户列表，本地缓存后可按活跃度评分筛选并导入收件人分组。
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="grid gap-3 lg:grid-cols-[1fr_1fr_auto]">
+        <Sheet
+          open={panel !== null}
+          onOpenChange={(open) => {
+            if (!open) setPanel(null)
+          }}
+        >
+          <SheetContent
+            side="right"
+            className="w-full gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-lg"
+          >
+            <SheetHeader>
+              <SheetTitle>
+                {panel === "settings" ? "连接 sub2api" : "筛选与评分"}
+              </SheetTitle>
+              <SheetDescription>
+                {panel === "settings"
+                  ? "管理员 API Key 拉取用户，本地缓存后用于筛选和导入。"
+                  : "评分满分 100；条件可组合，0 表示不限制。"}
+              </SheetDescription>
+            </SheetHeader>
+            <div className="flex-1 overflow-y-auto px-4 pb-4">
+        {panel === "settings" ? (
+        <Card className="border-0 shadow-none">
+          <CardContent className="space-y-4 px-0">
+            <div className="grid gap-3">
               <div className="grid gap-2">
                 <Label htmlFor="sub2api-base">Base URL</Label>
                 <Input
@@ -486,17 +528,16 @@ export function CustomersPage() {
             </p>
           </CardContent>
         </Card>
+        ) : null}
 
-        <Card className="shrink-0">
-          <CardHeader>
-            <CardTitle>筛选与评分</CardTitle>
-            <CardDescription>
+        {panel === "filters" ? (
+        <Card className="border-0 shadow-none">
+          <CardContent className="space-y-3 px-0">
+            <p className="text-xs text-muted-foreground">
               评分满分 100：最后活跃 45 + 最后使用 30 + 注册时长 10 + 余额 5 +
               充值记录 5 + 实时并发 5。停用账号记 0 分；从未活跃/使用的客户也会计入时间筛选。
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <div className="grid gap-3 lg:grid-cols-4">
+            </p>
+            <div className="grid gap-3 sm:grid-cols-2">
               <div className="grid gap-2">
                 <Label htmlFor="customer-query">搜索</Label>
                 <div className="relative">
@@ -578,7 +619,7 @@ export function CustomersPage() {
                   onChange={(event) => setCreatedTo(event.target.value)}
                 />
               </div>
-              <div className="flex items-end gap-2">
+              <div className="flex items-end gap-2 sm:col-span-2">
                 <Button onClick={applyFilters}>
                   <Search />
                   查询
@@ -590,9 +631,13 @@ export function CustomersPage() {
             </div>
           </CardContent>
         </Card>
+        ) : null}
+            </div>
+          </SheetContent>
+        </Sheet>
 
         {selected.size > 0 ? (
-          <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 px-3 py-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-2 rounded-lg border bg-muted/40 px-3 py-2">
             <span className="text-sm">
               已选{" "}
               <span className="font-semibold tabular-nums">{selected.size}</span>{" "}
@@ -633,8 +678,8 @@ export function CustomersPage() {
           </div>
         ) : null}
 
-        <Card>
-          <CardHeader>
+        <Card className="flex min-h-0 flex-1 flex-col">
+          <CardHeader className="shrink-0">
             <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
               <div className="space-y-1">
                 <CardTitle className="flex items-center gap-2">
@@ -676,9 +721,9 @@ export function CustomersPage() {
               </div>
             </div>
           </CardHeader>
-          <CardContent>
+          <CardContent className="flex min-h-0 flex-1 flex-col gap-3">
             {data && data.total === 0 && !loading ? (
-              <div className="flex flex-col items-center justify-center gap-3 rounded-lg border border-dashed py-16 text-center">
+              <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-lg border border-dashed py-16 text-center">
                 <div className="flex size-12 items-center justify-center rounded-full bg-muted">
                   <UserRoundSearch className="size-6 text-muted-foreground" />
                 </div>
@@ -693,10 +738,10 @@ export function CustomersPage() {
               </div>
             ) : (
               <>
-                <div className="max-h-[60vh] overflow-auto rounded-md border">
+                <div className="min-h-0 flex-1 overflow-auto rounded-md border">
                   <Table
                     containerClassName="overflow-visible"
-                    className="min-w-[1080px]"
+                    className="min-w-[980px]"
                   >
                     <TableHeader className="[&_th]:sticky [&_th]:top-0 [&_th]:z-10 [&_th]:bg-card">
                       <TableRow>
@@ -798,7 +843,7 @@ export function CustomersPage() {
                     没有匹配的客户
                   </p>
                 ) : null}
-                <div className="mt-3 flex items-center justify-between">
+                <div className="mt-0 flex shrink-0 items-center justify-between">
                   <p className="text-xs text-muted-foreground">
                     第 {page} / {totalPages} 页，共 {data?.total ?? 0} 个客户
                   </p>
