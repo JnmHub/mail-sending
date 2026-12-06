@@ -193,4 +193,5 @@
 | 2026-12-06 | 逐客户编辑 | 通过 | `PATCH /campaigns/1/jobs/2` 改为「手动主题/手动正文」，返回 200 |
 | 2026-12-06 | 优惠券页 UI | 通过 | 规则表格、启停、编辑弹窗、条件/动作字段渲染正常 |
 | 2026-12-06 | 含优惠券的生产构建 | 通过 | release 42.53s；`mail-sending_0.3.0_x64-setup.exe` 5.13 MiB |
+| 2026-12-06 | 生产 CORS PUT 修复 | 通过 | 预检 `OPTIONS` 200，`allow-methods` 含 `PUT`；`PUT /integrations/sub2api` 返回 200 |
 
