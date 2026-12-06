@@ -3,6 +3,7 @@ pub mod campaigns;
 pub mod config;
 pub mod credentials;
 pub mod db;
+pub mod excel;
 pub mod imap_check;
 pub mod oauth;
 pub mod recipients;

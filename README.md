@@ -6,7 +6,7 @@
 - **产品层**：发件账号池 × 收件人 × 模板 × 配额 → 单收件人队列 → 实时进度
 
 > **当前状态：v0.3 群发闭环可运行。**
-> 已完成：Tauri 窗口、SQLite、账号池、收件人、模板、群发任务与单 worker 队列、
+> 已完成：Tauri 窗口、SQLite、账号池、收件人分组与 Excel 导入、模板、群发任务与单 worker 队列、
 > SMTP XOAUTH2 真实投递、配额/冷却/跨日重置、SSE 进度、自动 IMAP Sent 核对、
 > 中英文退信扫描、无边框自定义标题栏、托盘常驻与 NSIS 安装包、shadcn/ui 全界面。
 > 未完成：断点续跑人工确认、代码签名/自动更新。
@@ -73,6 +73,7 @@ src-tauri/          Rust 后端 + Tauri 宿主
   src/campaigns.rs  容量预估与队列生成
   src/templates.rs  变量校验、渲染、HTML 降级
   src/recipients.rs 收件人文本解析与去重
+  src/excel.rs      Excel 邮箱列识别与导入
   src/smtp.rs       SMTP STARTTLS + XOAUTH2 + MIME 构造
   src/imap_check.rs IMAP Sent 核对 + 中英文退信扫描
   src/verifier.rs   自动 IMAP 核对循环
@@ -114,8 +115,8 @@ run/                本地凭据（gitignore，勿提交）
 - [x] 项目脚手架（Tauri + axum + React/shadcn）
 - [x] SQLite schema、账号导入、换票探活
 - [x] SMTP 单封投递（lettre + XOAUTH2 + 中文编码）
-- [x] 收件人导入/去重、模板 CRUD/复制/预览
-- [x] 群发任务、队列生成、单 worker 轮转、SSE 进度
+- [x] 收件人导入/去重、分组与 Excel 导入、模板 CRUD/复制/预览
+- [x] 群发任务按收件人分组选人、队列生成、单 worker 轮转、SSE 进度
 - [x] 配额/冷却/跨日重置与 token 缓存
 - [x] IMAP Sent 核对（自动 + 手动）与中英文退信扫描
 - [x] 托盘常驻（关闭窗口不退出）与 NSIS 安装包

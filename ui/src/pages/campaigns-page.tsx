@@ -19,6 +19,7 @@ import {
   type Campaign,
   type CampaignStats,
   type Estimate,
+  type Group,
   type Job,
   type Sender,
   type Template,
@@ -86,12 +87,14 @@ export function CampaignsPage() {
   const [campaigns, setCampaigns] = useState<Campaign[]>([])
   const [senders, setSenders] = useState<Sender[]>([])
   const [templates, setTemplates] = useState<Template[]>([])
+  const [groups, setGroups] = useState<Group[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
   const [form, setForm] = useState({
     name: "",
     template_id: 0,
+    group_id: 0,
     per_sender_cap: 4,
     gap_seconds: 3,
     selected: [] as number[],
@@ -110,14 +113,17 @@ export function CampaignsPage() {
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const [nextCampaigns, nextSenders, nextTemplates] = await Promise.all([
-        api.campaigns(),
-        api.senders(),
-        api.templates(),
-      ])
+      const [nextCampaigns, nextSenders, nextTemplates, nextGroups] =
+        await Promise.all([
+          api.campaigns(),
+          api.senders(),
+          api.templates(),
+          api.groups(),
+        ])
       setCampaigns(nextCampaigns)
       setSenders(nextSenders)
       setTemplates(nextTemplates)
+      setGroups(nextGroups)
       setError(null)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -150,6 +156,7 @@ export function CampaignsPage() {
     setForm({
       name: "",
       template_id: templates[0]?.id ?? 0,
+      group_id: groups[0]?.id ?? 0,
       per_sender_cap: 4,
       gap_seconds: 3,
       selected: usableSenders.map((sender) => sender.id),
@@ -166,6 +173,7 @@ export function CampaignsPage() {
       const result = await api.estimateCampaign(
         form.selected,
         form.per_sender_cap,
+        form.group_id,
       )
       setEstimate(result.estimate)
     } catch (err) {
@@ -183,6 +191,7 @@ export function CampaignsPage() {
         name: form.name,
         template_id: form.template_id,
         sender_ids: form.selected,
+        group_id: form.group_id,
         per_sender_cap: form.per_sender_cap,
         gap_seconds: form.gap_seconds,
         batch_size: 5,
@@ -368,7 +377,7 @@ export function CampaignsPage() {
                           <div className="flex flex-col gap-0.5">
                             <span className="font-medium">{campaign.name}</span>
                             <span className="text-xs text-muted-foreground">
-                              模板 #{campaign.template_id} · {campaign.sender_ids.length} 个账号 · 单账号 {campaign.per_sender_cap} 封
+                              分组 {groups.find((group) => group.id === campaign.group_id)?.name ?? "全部"} · 模板 #{campaign.template_id} · {campaign.sender_ids.length} 个账号 · 单账号 {campaign.per_sender_cap} 封
                             </span>
                           </div>
                         </TableCell>
@@ -412,6 +421,12 @@ export function CampaignsPage() {
                                 </Button>
                               </DropdownMenuTrigger>
                               <DropdownMenuContent align="end" className="w-40">
+                                <DropdownMenuItem
+                                  onSelect={() => setProgressId(campaign.id)}
+                                >
+                                  <Activity />
+                                  查看进度
+                                </DropdownMenuItem>
                                 {["draft", "paused"].includes(campaign.status) ? (
                                   <DropdownMenuItem
                                     onSelect={() =>
@@ -476,6 +491,32 @@ export function CampaignsPage() {
                 onChange={(event) => setForm({ ...form, name: event.target.value })}
                 placeholder="12 月产品更新"
               />
+            </div>
+
+            <div className="grid gap-2">
+              <Label>收件人分组</Label>
+              <Select
+                value={form.group_id ? String(form.group_id) : ""}
+                onValueChange={(value) =>
+                  setForm({ ...form, group_id: Number(value) })
+                }
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="选择收件人分组" />
+                </SelectTrigger>
+                <SelectContent>
+                  {groups.map((group) => (
+                    <SelectItem key={group.id} value={String(group.id)}>
+                      {group.name}（{group.count} 人）
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              {groups.length === 0 ? (
+                <p className="text-xs text-destructive">
+                  请先到「收件人」创建一个分组
+                </p>
+              ) : null}
             </div>
 
             <div className="grid gap-2">
@@ -642,6 +683,7 @@ export function CampaignsPage() {
                 creating ||
                 !form.name.trim() ||
                 !form.template_id ||
+                !form.group_id ||
                 form.selected.length === 0
               }
             >

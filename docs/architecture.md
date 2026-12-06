@@ -32,10 +32,10 @@
 |---|---|---|---|
 | 配置/路径 | `config.rs` | ✅ | 数据目录、端口、凭据解析顺序 |
 | 凭据解析 | `credentials.rs` | ✅ | 4 字段校验、逐行报告 |
-| 持久化 | `db.rs` + `migrations/` | ✅ | schema v2、WAL、`CHECK`、跨日重置 |
+| 持久化 | `db.rs` + `migrations/` | ✅ | schema v6、WAL、`CHECK`、跨日重置 |
 | 换票 + 缓存 | `oauth.rs` + `tokens.rs` | ✅ | `consumers` 端点、5 分钟提前量缓存 |
 | SMTP 投递 | `smtp.rs` | ✅ | lettre + STARTTLS + 显式 XOAUTH2 + 单收件人 |
-| 收件人 | `recipients.rs` | ✅ | 文本/CSV 行解析、全局去重、退订 |
+| 收件人 | `recipients.rs` + `excel.rs` | ✅ | 文本/CSV/Excel 导入、分组、全局去重、退订 |
 | 模板 | `templates.rs` | ✅ | 变量白名单、渲染、HTML→纯文本降级 |
 | 队列生成 | `campaigns.rs` | ✅ | 容量预估、按收件人摊平成单地址 job |
 | 调度 | `scheduler.rs` | ✅ | 全局单 worker、配额/冷却/间隔、暂停/终止 |
@@ -97,8 +97,11 @@
 | `POST` | `/api/mailer/senders/{id}/verify` | 真实换票探活，轮换 token 立即落盘 |
 | `POST` | `/api/mailer/senders/{id}/test-send` | **规范外调试端点**：单封真实发信，计入配额与状态 |
 | `POST` | `/api/mailer/senders/{id}/scan-bounces` | IMAP 扫 INBOX 退信，命中地址置 `bounced` |
-| `GET` | `/api/mailer/recipients` | `?state=&q=&page=&page_size=`，含状态计数 |
-| `POST` | `/api/mailer/recipients/import` | `{text, tags?}`，一行 `email[,name[,tags]]` |
+| `GET` | `/api/mailer/recipients` | `?group_id=&state=&q=&page=&page_size=`，含状态计数 |
+| `POST` | `/api/mailer/recipients/import` | `{text?, path?, tags?, group_id?}`；支持 .xlsx/.xls/.csv/.txt |
+| `GET/POST` | `/api/mailer/groups` | 分组列表 / 新建 |
+| `PATCH/DELETE` | `/api/mailer/groups/{id}` | 重命名 / 删除（被任务引用时拒绝） |
+| `POST` | `/api/mailer/groups/{id}/duplicate` | 复制分组（继承成员） |
 | `POST` | `/api/mailer/recipients/import-to-unsubscribe` | 加入退订黑名单 |
 | `DELETE` | `/api/mailer/recipients/{id}` | 已进入队列时拒绝 |
 | `GET/POST` | `/api/mailer/templates` | 列表 / 新建（变量白名单校验） |
@@ -152,6 +155,15 @@
 - **托盘菜单**：左键单击显示窗口；右键菜单「显示窗口 / 退出」。只有「退出」会结束进程。
 - **打包**：`bundle.active=true`，Windows 目标 NSIS；图标在 `src-tauri/icons/`。
   命令 `npm run desktop:build`，产物在 `src-tauri/target/release/bundle/nsis/`。
+
+### 2.8 收件人分组与 Excel 导入（v0.4）
+
+- `recipient_groups` + `recipient_group_members` 多对多：同一邮箱可在多个分组；删除分组只删关系。
+- 新建/重命名/删除/复制分组；复制会继承全部成员，名称自动 `副本 / 副本 2`。
+- Excel 导入：任意 sheet 前 30 行找「邮箱 / email / 邮件地址」表头，可选「姓名 / name / 用户名」列；
+  找不到表头时选前 50 行里有效邮箱最多的列。实测 `主站用户7天活跃统计_*.xlsx` 读取 Sheet2 的 1177 个邮箱。
+- 导入目标必须是分组；老数据迁移时自动建立「默认分组」并放入已有收件人。
+- 群发任务新增 `group_id`，建队列时只取该分组的 `pending/failed` 且 30 天内未发送的收件人。
 
 ## 3. 关键流程
 

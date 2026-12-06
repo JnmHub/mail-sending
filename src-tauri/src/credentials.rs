@@ -45,7 +45,7 @@ pub fn parse_line(line: &str) -> Result<Option<Credential>, ParseError> {
     }
 
     Ok(Some(Credential {
-        email: email.to_string(),
+        email: email.to_lowercase(),
         password: fields[1].to_string(),
         client_id: fields[2].to_string(),
         refresh_token: fields[3].to_string(),

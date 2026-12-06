@@ -105,14 +105,25 @@ export interface RecipientList {
   total: number
   page: number
   page_size: number
+  group_id: number
   counts: { state: string; count: number }[]
+}
+
+export interface Group {
+  id: number
+  name: string
+  count: number
+  created_at: number
 }
 
 export interface ImportResultBase {
   total: number
   added: number
   skipped?: number
+  group_added?: number
+  group_skipped?: number
   invalid: number
+  source?: string
   issues: ImportIssue[]
 }
 
@@ -151,6 +162,7 @@ export interface Campaign {
   name: string
   template_id: number
   sender_ids: number[]
+  group_id: number
   per_sender_cap: number
   gap_seconds: number
   batch_size: number
@@ -233,6 +245,7 @@ export interface CampaignInput {
   name: string
   template_id: number
   sender_ids: number[]
+  group_id: number
   per_sender_cap: number
   gap_seconds: number
   batch_size: number
@@ -265,10 +278,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   health: () => request<Health>("/health"),
   senders: () => request<Sender[]>("/senders"),
-  importSenders: (path: string, replace: boolean) =>
+  importSenders: (input: { path?: string; text?: string; replace: boolean }) =>
     request<ImportResult>("/senders/import", {
       method: "POST",
-      body: JSON.stringify({ path, replace }),
+      body: JSON.stringify(input),
     }),
   verifySender: (id: number) =>
     request<VerifyResult>(`/senders/${id}/verify`, { method: "POST" }),
@@ -282,8 +295,30 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input),
     }),
-  recipients: (params: { state?: string; q?: string; page?: number; page_size?: number }) => {
+  groups: () => request<Group[]>("/groups"),
+  createGroup: (name: string) =>
+    request<Group>("/groups", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+  renameGroup: (id: number, name: string) =>
+    request<Group>(`/groups/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name }),
+    }),
+  deleteGroup: (id: number) =>
+    request<{ ok: boolean }>(`/groups/${id}`, { method: "DELETE" }),
+  duplicateGroup: (id: number) =>
+    request<Group>(`/groups/${id}/duplicate`, { method: "POST" }),
+  recipients: (params: {
+    group_id?: number
+    state?: string
+    q?: string
+    page?: number
+    page_size?: number
+  }) => {
     const search = new URLSearchParams()
+    if (params.group_id) search.set("group_id", String(params.group_id))
     if (params.state) search.set("state", params.state)
     if (params.q) search.set("q", params.q)
     if (params.page) search.set("page", String(params.page))
@@ -291,10 +326,15 @@ export const api = {
     const suffix = search.toString()
     return request<RecipientList>(`/recipients${suffix ? `?${suffix}` : ""}`)
   },
-  importRecipients: (text: string, tags: string) =>
+  importRecipients: (input: {
+    text?: string
+    path?: string
+    tags?: string
+    group_id?: number
+  }) =>
     request<ImportResultBase>("/recipients/import", {
       method: "POST",
-      body: JSON.stringify({ text, tags }),
+      body: JSON.stringify(input),
     }),
   deleteRecipient: (id: number) =>
     request<{ ok: boolean }>(`/recipients/${id}`, { method: "DELETE" }),
@@ -329,12 +369,13 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input),
     }),
-  estimateCampaign: (senderIds: number[], perSenderCap: number) =>
+  estimateCampaign: (senderIds: number[], perSenderCap: number, groupId?: number) =>
     request<{ estimate: Estimate; recipient_count: number }>("/campaigns/estimate", {
       method: "POST",
       body: JSON.stringify({
         sender_ids: senderIds,
         per_sender_cap: perSenderCap,
+        group_id: groupId,
       }),
     }),
   startCampaign: (id: number) =>

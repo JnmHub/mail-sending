@@ -57,7 +57,7 @@
 |---|---|---|---|
 | 1 | SQLite schema + 迁移 | 建表成功，`CHECK` 生效 | [x] |
 | 2 | 发件账号导入 + 探活 | 50 个号全部 `verify` 通过 | 导入 50/50；探活 49/50（#1 被微软标记 abuse，已置 `dead`） |
-| 3 | 收件人导入 + 去重 | 重复地址只留一个 | [x] 文件内 + 数据库 UNIQUE；已导入 1 个 |
+| 3 | 收件人导入 + 去重 | 重复地址只留一个 | [x] 文件内 + 数据库 UNIQUE；已导入 1191 个 |
 | 4 | 模板 CRUD + 复制 | 复制出 `X 副本`、`X 副本 2` | 🟡 接口/UI 已实现，副本命名未单测 |
 | 5 | 模板预览（iframe sandbox） | 带 `<script>` 的内容不执行 | [x] `sandbox=""` + `srcDoc` |
 | 6 | 发送前检查 | 主题含「测试」弹警告 | 🟡 响应内 warnings；尚未发送前拦截 |
@@ -69,6 +69,10 @@
 | 12 | 实时进度（SSE） | 界面数字实时跳 | [x] `/stats/stream` + 进度弹窗 |
 | 13 | HTML 模式 | 同时带 `text/plain` 降级 | [x] `html_to_text` + 单测；模板页可选 HTML |
 | 14 | 退信识别 | 主题含 `Undeliverable` 自动标 `bounced` | [x] 中英文标记 + DSN 地址提取；当前无真实退信 |
+| 15 | 收件人分组 | 新建 / 复制 / 重命名 / 删除 | [x] 复制继承 1177 成员；删除副本成功 |
+| 16 | Excel 导入 | 自动识别邮箱列 | [x] Sheet2 读取 1177 个邮箱，无效 0 |
+| 17 | 发件账号粘贴导入 | 多行、不限制请求体 | [x] 粘贴 2 行，大小写归一后 skipped=2 |
+| 18 | 群发按分组选人 | 只发所选分组 | [x] 容量预估返回该组 1177 人 |
 
 ## D. 业务不变量测试（对应 §15 R1–R11）
 
@@ -91,13 +95,16 @@
 | 检查 | 命令 | 状态 |
 |---|---|---|
 | 前端类型检查 + 构建 | `cd ui && npm run build` | [x] 通过 |
-| `cargo test`（健壮性） | `cargo test` | [x] 33 passed（含自动核对/中英文退信） |
+| `cargo test`（健壮性） | `cargo test` | [x] 34 passed（含 Excel/自动核对/中英文退信） |
 | 无头 API | `MAILER_NO_WINDOW=1 cargo run` 后 `curl /api/mailer/health` | [x] 通过（端口 17395） |
 | 导入 50 个账号 | 前端「导入账号」或 POST `/senders/import` | [x] 新增 50、重复导入 50 条全部跳过 |
 | 单个账号换票 | POST `/senders/{id}/verify` | [x] 49/50 通过；#1 AADSTS70000 |
 | 账号编辑 | PATCH `/senders/2` | [x] 显示名「邮件助理」、配额 4、启用 |
 | SMTP 单封发信 | POST `/senders/2/test-send` | [x] 2 封 250，返回 Message-ID；`cold → warming` |
-| 收件人导入 | POST `/recipients/import` | [x] 新增 1、无效 0 |
+| 收件人导入 | POST `/recipients/import` | [x] Excel 1177 个、文本导入正常 |
+| 收件人分组 | 新建/复制/重命名/删除 | [x] 复制继承 1177；删除副本成功 |
+| 发件账号粘贴 | POST `/senders/import` `{text}` | [x] 2 行、大小写归一后 skipped=2 |
+| 分组容量预估 | POST `/campaigns/estimate` `group_id` | [x] 1177 人 → 4 封/天，295 天 |
 | 模板创建 | POST `/templates` | [x] 变量 `name,sender_name,date`，中文 UTF-8 正确 |
 | 容量预估 | POST `/campaigns/estimate` | [x] 单账号剩余 2 封，预计 1 天 |
 | 群发闭环 | 创建 → start → 自动投递 | [x] 1/1 sent，任务 `done`，Message-ID 落库 |
@@ -143,6 +150,10 @@
 | 2026-12-06 | 自动 IMAP 核对 | 通过 | 4 封历史 job + 10 封压力任务在 1–2 分钟内全部自动 `imap_verified=1` |
 | 2026-12-06 | 中英文退信 | 通过 | 单测覆盖 `退信 / 投递失败 / 未送达` 与英文 DSN 主题；扫描 0 命中 |
 | 2026-12-06 | 自定义标题栏 | 通过 | `decorations=false`；最大化 `IsZoomed=true`、最小化 `IsIconic=true`；关闭后窗口隐藏、进程存活；窗口样式含 `WS_THICKFRAME` |
+| 2026-12-06 | Excel 收件人导入 | 通过 | `主站用户7天活跃统计_*.xlsx` → Sheet2 读取 1177 个邮箱，invalid=0，全部入组 |
+| 2026-12-06 | 分组复制/删除 | 通过 | 复制 1177 成员；删除副本成功；被任务引用的分组会 409 |
+| 2026-12-06 | 发件账号粘贴 | 通过 | 2 行 `email----password----clientId----refreshToken`，大小写归一后 skipped=2，总数仍 50 |
+| 2026-12-06 | 群发按分组 | 通过 | 选中「Excel 活跃用户」预估 1177 人；完成任务的「更多」菜单显示「查看进度」 |
 | 2026-12-06 | 10 封长跑 | 通过 | 任务 3：10 个账号各 1 封，10/10 sent、0 failed、任务 `done`，各账号 `sent_today=1` |
 | 2026-12-06 | 554 真实触发 | 通过 | 账号 2 第 5 封返回 `554 ... OutboundSpamException`；状态 `throttled`、冷却 86399s、`last_error` 落库 |
 | 2026-12-06 | 冷却预检 | 通过 | 冷却中再次 `test-send` 返回 `throttled`，未发起 SMTP |

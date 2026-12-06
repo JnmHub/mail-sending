@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { Textarea } from "@/components/ui/textarea"
 
 interface ImportDialogProps {
   open: boolean
@@ -30,6 +31,7 @@ export function ImportDialog({
   onImported,
 }: ImportDialogProps) {
   const [path, setPath] = useState(defaultPath)
+  const [text, setText] = useState("")
   const [replace, setReplace] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -38,6 +40,7 @@ export function ImportDialog({
   useEffect(() => {
     if (open) {
       setPath(defaultPath)
+      setText("")
       setReplace(false)
       setError(null)
       setResult(null)
@@ -48,7 +51,12 @@ export function ImportDialog({
     setBusy(true)
     setError(null)
     try {
-      const imported = await api.importSenders(path.trim(), replace)
+      const pasted = text.trim()
+      const imported = await api.importSenders({
+        path: pasted ? undefined : path.trim() || undefined,
+        text: pasted || undefined,
+        replace,
+      })
       setResult(imported)
       onImported(imported)
     } catch (err) {
@@ -60,7 +68,7 @@ export function ImportDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>导入发件账号</DialogTitle>
           <DialogDescription>
@@ -68,7 +76,7 @@ export function ImportDialog({
             <code className="mx-1 rounded bg-muted px-1 py-0.5 text-xs">
               email----password----clientId----refreshToken
             </code>
-            。密码不参与发信，仅保留作人工登录兜底。
+            。可以选文件，也可以直接粘贴多行；粘贴内容优先。
           </DialogDescription>
         </DialogHeader>
 
@@ -83,6 +91,22 @@ export function ImportDialog({
               spellCheck={false}
               autoComplete="off"
             />
+          </div>
+
+          <div className="grid gap-2">
+            <Label htmlFor="credentials-text">或直接粘贴（一行一个）</Label>
+            <Textarea
+              id="credentials-text"
+              value={text}
+              onChange={(event) => setText(event.target.value)}
+              rows={8}
+              className="max-h-64 resize-none font-mono text-xs"
+              placeholder={"sender004@hotmail.com----password----clientId----refreshToken\nsender002@hotmail.com----password----clientId----refreshToken"}
+              spellCheck={false}
+            />
+            <p className="text-xs text-muted-foreground">
+              不限制行数/请求体大小；粘贴内容非空时忽略上面的文件路径。
+            </p>
           </div>
 
           <div className="flex items-start gap-2 rounded-lg border p-3">
@@ -149,7 +173,10 @@ export function ImportDialog({
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             关闭
           </Button>
-          <Button onClick={handleImport} disabled={busy || !path.trim()}>
+          <Button
+            onClick={handleImport}
+            disabled={busy || (!text.trim() && !path.trim())}
+          >
             {busy ? <LoaderCircle className="animate-spin" /> : <FileUp />}
             开始导入
           </Button>

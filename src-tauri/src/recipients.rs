@@ -51,7 +51,7 @@ pub fn parse_text(text: &str) -> (Vec<RecipientInput>, Vec<ImportIssue>) {
         }
 
         rows.push(RecipientInput {
-            email: email.to_string(),
+            email: email.to_lowercase(),
             name: fields.get(1).copied().unwrap_or("").to_string(),
             tags: fields.get(2).copied().unwrap_or("").to_string(),
         });

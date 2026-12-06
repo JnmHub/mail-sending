@@ -3,14 +3,22 @@ import {
   ChevronLeft,
   ChevronRight,
   CircleAlert,
+  Copy,
+  FolderPlus,
   Inbox,
   LoaderCircle,
+  Pencil,
   Search,
   Trash2,
   UserPlus,
 } from "lucide-react"
 import { toast } from "sonner"
-import { api, type ImportResultBase, type RecipientList } from "@/lib/api"
+import {
+  api,
+  type Group,
+  type ImportResultBase,
+  type RecipientList,
+} from "@/lib/api"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -55,6 +63,8 @@ const PAGE_SIZE = 50
 
 export function RecipientsPage() {
   const [data, setData] = useState<RecipientList | null>(null)
+  const [groups, setGroups] = useState<Group[]>([])
+  const [activeGroup, setActiveGroup] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [query, setQuery] = useState("")
@@ -62,17 +72,35 @@ export function RecipientsPage() {
   const [page, setPage] = useState(1)
   const [importOpen, setImportOpen] = useState(false)
   const [text, setText] = useState("")
+  const [path, setPath] = useState("")
   const [tags, setTags] = useState("")
+  const [groupTarget, setGroupTarget] = useState(0)
   const [asUnsubscribe, setAsUnsubscribe] = useState(false)
   const [busy, setBusy] = useState(false)
   const [importError, setImportError] = useState<string | null>(null)
   const [importResult, setImportResult] = useState<ImportResultBase | null>(null)
   const [deleteId, setDeleteId] = useState<number | null>(null)
+  const [groupDialog, setGroupDialog] = useState<"create" | "rename" | null>(null)
+  const [groupName, setGroupName] = useState("")
+  const [deleteGroupTarget, setDeleteGroupTarget] = useState<Group | null>(null)
+
+  const loadGroups = useCallback(async () => {
+    try {
+      setGroups(await api.groups())
+    } catch {
+      // 保留旧分组
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadGroups()
+  }, [loadGroups])
 
   const load = useCallback(async () => {
     setLoading(true)
     try {
       const next = await api.recipients({
+        group_id: activeGroup || undefined,
         state,
         q: query.trim(),
         page,
@@ -85,7 +113,7 @@ export function RecipientsPage() {
     } finally {
       setLoading(false)
     }
-  }, [state, query, page])
+  }, [activeGroup, state, query, page])
 
   useEffect(() => {
     void load()
@@ -112,11 +140,17 @@ export function RecipientsPage() {
         })
         toast.success("已加入退订黑名单", { description: `${result.added} 个地址` })
       } else {
-        const result = await api.importRecipients(text, tags)
+        const result = await api.importRecipients({
+          path: path.trim() || undefined,
+          text: (path.trim() ? "" : text) || undefined,
+          tags,
+          group_id: groupTarget || activeGroup || undefined,
+        })
         setImportResult(result)
         toast.success("导入完成", {
-          description: `新增 ${result.added}，跳过 ${result.skipped ?? 0}`,
+          description: `新增 ${result.added}，已存在 ${result.skipped ?? 0}，分组新增 ${result.group_added ?? 0}`,
         })
+        await loadGroups()
       }
       setPage(1)
       await load()
@@ -124,6 +158,83 @@ export function RecipientsPage() {
       setImportError(err instanceof Error ? err.message : String(err))
     } finally {
       setBusy(false)
+    }
+  }
+
+  function openImport() {
+    setText("")
+    setPath("")
+    setTags("")
+    setAsUnsubscribe(false)
+    setImportError(null)
+    setImportResult(null)
+    setGroupTarget(activeGroup || groups[0]?.id || 0)
+    setImportOpen(true)
+  }
+
+  function openCreateGroup() {
+    setGroupName("")
+    setGroupDialog("create")
+  }
+
+  function openRenameGroup() {
+    const current = groups.find((group) => group.id === activeGroup)
+    setGroupName(current?.name ?? "")
+    setGroupDialog("rename")
+  }
+
+  async function saveGroup() {
+    const name = groupName.trim()
+    if (!name) return
+    try {
+      if (groupDialog === "create") {
+        const group = await api.createGroup(name)
+        setActiveGroup(group.id)
+        toast.success("分组已创建", { description: name })
+      } else {
+        await api.renameGroup(activeGroup, name)
+        toast.success("分组已重命名")
+      }
+      setGroupDialog(null)
+      await loadGroups()
+      setPage(1)
+    } catch (err) {
+      toast.error("保存分组失败", {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  async function duplicateActiveGroup() {
+    if (!activeGroup) return
+    try {
+      const group = await api.duplicateGroup(activeGroup)
+      setActiveGroup(group.id)
+      toast.success("分组已复制", {
+        description: `${group.name} · ${group.count} 个收件人`,
+      })
+      await loadGroups()
+      setPage(1)
+    } catch (err) {
+      toast.error("复制分组失败", {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  async function handleDeleteGroup() {
+    if (!deleteGroupTarget) return
+    try {
+      await api.deleteGroup(deleteGroupTarget.id)
+      toast.success("分组已删除")
+      if (activeGroup === deleteGroupTarget.id) setActiveGroup(0)
+      setDeleteGroupTarget(null)
+      await loadGroups()
+      await load()
+    } catch (err) {
+      toast.error("删除分组失败", {
+        description: err instanceof Error ? err.message : String(err),
+      })
     }
   }
 
@@ -151,7 +262,7 @@ export function RecipientsPage() {
           <ChevronRight className="size-3.5 text-muted-foreground" />
           <span className="font-medium">收件人</span>
         </div>
-        <Button size="sm" onClick={() => setImportOpen(true)}>
+        <Button size="sm" onClick={openImport}>
           <UserPlus />
           导入收件人
         </Button>
@@ -165,6 +276,60 @@ export function RecipientsPage() {
             <AlertDescription className="break-all">{error}</AlertDescription>
           </Alert>
         ) : null}
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Select
+            value={String(activeGroup)}
+            onValueChange={(value) => {
+              setActiveGroup(Number(value))
+              setPage(1)
+            }}
+          >
+            <SelectTrigger size="sm" className="w-64">
+              <SelectValue placeholder="选择分组" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="0">全部收件人</SelectItem>
+              {groups.map((group) => (
+                <SelectItem key={group.id} value={String(group.id)}>
+                  {group.name}（{group.count}）
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Button variant="outline" size="sm" onClick={openCreateGroup}>
+            <FolderPlus />
+            新建分组
+          </Button>
+          {activeGroup > 0 ? (
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void duplicateActiveGroup()}
+              >
+                <Copy />
+                复制分组
+              </Button>
+              <Button variant="outline" size="sm" onClick={openRenameGroup}>
+                <Pencil />
+                重命名
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() =>
+                  setDeleteGroupTarget(
+                    groups.find((group) => group.id === activeGroup) ?? null,
+                  )
+                }
+              >
+                <Trash2 />
+                删除分组
+              </Button>
+            </>
+          ) : null}
+        </div>
 
         <div className="flex flex-wrap items-center gap-2">
           {Object.entries(STATES).map(([key, label]) => (
@@ -246,7 +411,7 @@ export function RecipientsPage() {
                 粘贴一行一个邮箱，可带姓名和标签。
               </p>
             </div>
-            <Button onClick={() => setImportOpen(true)}>
+            <Button onClick={openImport}>
               <UserPlus />
               导入收件人
             </Button>
@@ -317,16 +482,56 @@ export function RecipientsPage() {
       </div>
 
       <Dialog open={importOpen} onOpenChange={setImportOpen}>
-        <DialogContent className="sm:max-w-lg">
+        <DialogContent className="sm:max-w-xl">
           <DialogHeader>
             <DialogTitle>导入收件人</DialogTitle>
             <DialogDescription>
-              一行一个：<code>email</code>、<code>email,name</code> 或{" "}
-              <code>email,name,tags</code>。支持逗号或 Tab 分隔，自动去重。
+              支持 Excel（.xlsx/.xls）、CSV/TXT 文件，或直接粘贴。文本一行一个：
+              <code>email</code>、<code>email,name</code> 或{" "}
+              <code>email,name,tags</code>。自动去重。
             </DialogDescription>
           </DialogHeader>
 
           <div className="grid gap-4">
+            <div className="grid gap-2">
+              <Label>导入到分组</Label>
+              <Select
+                value={String(groupTarget || groups[0]?.id || 0)}
+                onValueChange={(value) => setGroupTarget(Number(value))}
+                disabled={asUnsubscribe}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="选择分组" />
+                </SelectTrigger>
+                <SelectContent>
+                  {groups.map((group) => (
+                    <SelectItem key={group.id} value={String(group.id)}>
+                      {group.name}（{group.count}）
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              {groups.length === 0 ? (
+                <p className="text-xs text-destructive">请先创建一个分组</p>
+              ) : null}
+            </div>
+
+            <div className="grid gap-2">
+              <Label htmlFor="recipient-path">文件路径（.xlsx / .csv / .txt）</Label>
+              <Input
+                id="recipient-path"
+                value={path}
+                onChange={(event) => setPath(event.target.value)}
+                placeholder="C:\Users\...\主站用户7天活跃统计.xlsx"
+                spellCheck={false}
+                autoComplete="off"
+                disabled={asUnsubscribe}
+              />
+              <p className="text-xs text-muted-foreground">
+                Excel 会自动找「邮箱」列；找不到表头时选有效邮箱最多的列。填了路径就忽略下面的粘贴内容。
+              </p>
+            </div>
+
             <div className="grid gap-2">
               <Label htmlFor="recipient-tags">统一标签（可选）</Label>
               <Input
@@ -338,14 +543,15 @@ export function RecipientsPage() {
               />
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="recipient-text">地址列表</Label>
+              <Label htmlFor="recipient-text">或粘贴地址列表</Label>
               <Textarea
                 id="recipient-text"
                 value={text}
                 onChange={(event) => setText(event.target.value)}
-                rows={8}
-                className="max-h-64 resize-none font-mono text-xs"
+                rows={7}
+                className="max-h-56 resize-none font-mono text-xs"
                 placeholder={"a@example.com\nb@example.com,张三\nc@example.com,李四,vip"}
+                disabled={!asUnsubscribe && path.trim().length > 0}
               />
             </div>
             <div className="flex items-start gap-2 rounded-lg border p-3">
@@ -377,7 +583,10 @@ export function RecipientsPage() {
                 <Badge variant="secondary">总计 {importResult.total}</Badge>
                 <Badge>新增 {importResult.added}</Badge>
                 {importResult.skipped !== undefined ? (
-                  <Badge variant="outline">跳过 {importResult.skipped}</Badge>
+                  <Badge variant="outline">已存在 {importResult.skipped}</Badge>
+                ) : null}
+                {importResult.group_added !== undefined ? (
+                  <Badge variant="outline">入组 {importResult.group_added}</Badge>
                 ) : null}
                 {importResult.invalid > 0 ? (
                   <Badge variant="destructive">无效 {importResult.invalid}</Badge>
@@ -390,7 +599,14 @@ export function RecipientsPage() {
             <Button variant="outline" onClick={() => setImportOpen(false)}>
               关闭
             </Button>
-            <Button onClick={handleImport} disabled={busy || !text.trim()}>
+            <Button
+              onClick={handleImport}
+              disabled={
+                busy ||
+                (asUnsubscribe ? !text.trim() : !text.trim() && !path.trim()) ||
+                (!asUnsubscribe && groups.length === 0)
+              }
+            >
               {busy ? <LoaderCircle className="animate-spin" /> : <UserPlus />}
               导入
             </Button>
@@ -412,6 +628,64 @@ export function RecipientsPage() {
             </Button>
             <Button variant="destructive" onClick={handleDelete}>
               删除
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={groupDialog !== null}
+        onOpenChange={(open) => !open && setGroupDialog(null)}
+      >
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>
+              {groupDialog === "create" ? "新建分组" : "重命名分组"}
+            </DialogTitle>
+            <DialogDescription>
+              分组只保存成员关系，同一个收件人可以属于多个分组。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-2">
+            <Label htmlFor="group-name">分组名称</Label>
+            <Input
+              id="group-name"
+              value={groupName}
+              onChange={(event) => setGroupName(event.target.value)}
+              placeholder="例如：主站活跃用户"
+              maxLength={40}
+              autoFocus
+            />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setGroupDialog(null)}>
+              取消
+            </Button>
+            <Button onClick={() => void saveGroup()} disabled={!groupName.trim()}>
+              {groupDialog === "create" ? "创建" : "保存"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={deleteGroupTarget !== null}
+        onOpenChange={(open) => !open && setDeleteGroupTarget(null)}
+      >
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>删除分组？</DialogTitle>
+            <DialogDescription>
+              {deleteGroupTarget?.name}：只删除分组和成员关系，不删除收件人本身。
+              被群发任务引用的分组会被拒绝删除。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDeleteGroupTarget(null)}>
+              取消
+            </Button>
+            <Button variant="destructive" onClick={() => void handleDeleteGroup()}>
+              删除分组
             </Button>
           </DialogFooter>
         </DialogContent>

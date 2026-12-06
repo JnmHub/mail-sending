@@ -98,7 +98,7 @@ pub fn build_jobs(
     }
 
     let recipients = db
-        .eligible_recipients(dedupe_days)
+        .eligible_recipients(dedupe_days, campaign.group_id)
         .map_err(|err| err.to_string())?;
     if recipients.is_empty() {
         return Err("没有可发送的收件人（可能都发过或已在队列中）".to_string());
@@ -196,7 +196,7 @@ mod tests {
         seed(&db);
         let template = db.template(1).unwrap().unwrap();
         let id = db
-            .create_campaign("c", 1, &[1, 2], 2, 3.0, 5, 45.0)
+            .create_campaign("c", 1, &[1, 2], 2, 3.0, 5, 45.0, 0)
             .unwrap();
         let campaign = db.campaign(id).unwrap().unwrap();
         let count = build_jobs(&db, &campaign, &template, 30).unwrap();

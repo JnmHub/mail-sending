@@ -1,16 +1,16 @@
 use crate::{
     campaigns, config, credentials,
     db::{
-        self, CampaignDto, CampaignStats, Db, JobDto, SenderDto, TemplateDto,
+        self, CampaignDto, CampaignStats, Db, GroupDto, JobDto, SenderDto, TemplateDto,
     },
-    imap_check, oauth, recipients, scheduler,
+    excel, imap_check, oauth, recipients, scheduler,
     smtp::{self, SendFailure, SendOutcome},
     templates,
     tokens::{TokenCache, TokenError},
     verifier,
 };
 use axum::{
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderValue, Method, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -75,6 +75,18 @@ pub fn router(state: AppState) -> Router {
             "/api/mailer/senders/{id}/scan-bounces",
             post(scan_bounces),
         )
+        .route(
+            "/api/mailer/groups",
+            get(list_groups).post(create_group),
+        )
+        .route(
+            "/api/mailer/groups/{id}",
+            patch(rename_group).delete(delete_group),
+        )
+        .route(
+            "/api/mailer/groups/{id}/duplicate",
+            post(duplicate_group),
+        )
         .route("/api/mailer/recipients", get(list_recipients))
         .route("/api/mailer/recipients/import", post(import_recipients))
         .route(
@@ -118,6 +130,8 @@ pub fn router(state: AppState) -> Router {
             get(campaign_stats_stream),
         )
         .layer(cors)
+        // 账号池粘贴导入可能很大，关闭 axum 默认 2 MB JSON 限制。
+        .layer(DefaultBodyLimit::disable())
         .with_state(state)
 }
 
@@ -209,10 +223,6 @@ async fn import_senders(
             (text, path.display().to_string())
         }
     };
-
-    if text.len() > 5 * 1024 * 1024 {
-        return Err(ApiError::bad("file_too_large", "凭据文件超过 5 MB"));
-    }
 
     let report = credentials::parse_text(&text);
     let stats = state
@@ -581,6 +591,8 @@ fn handle_oauth_failure(
 #[derive(Debug, Deserialize)]
 struct RecipientQuery {
     #[serde(default)]
+    group_id: i64,
+    #[serde(default)]
     state: String,
     #[serde(default)]
     q: String,
@@ -595,13 +607,20 @@ async fn list_recipients(
     let page = query.page.unwrap_or(1).max(1);
     let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
     let offset = (page - 1) * page_size;
+    let group_id = query.group_id.max(0);
     let (items, total) = state
         .db
-        .list_recipients(query.state.trim(), query.q.trim(), page_size, offset)
+        .list_recipients(
+            group_id,
+            query.state.trim(),
+            query.q.trim(),
+            page_size,
+            offset,
+        )
         .map_err(ApiError::db)?;
     let counts = state
         .db
-        .recipient_counts()
+        .recipient_counts(group_id)
         .map_err(ApiError::db)?
         .into_iter()
         .map(|(name, count)| json!({ "state": name, "count": count }))
@@ -611,28 +630,64 @@ async fn list_recipients(
         "total": total,
         "page": page,
         "page_size": page_size,
+        "group_id": group_id,
         "counts": counts,
     })))
 }
 
 #[derive(Debug, Deserialize)]
 struct ImportRecipientsBody {
+    #[serde(default)]
     text: String,
     #[serde(default)]
+    path: String,
+    #[serde(default)]
     tags: String,
+    #[serde(default)]
+    group_id: i64,
 }
 
 async fn import_recipients(
     State(state): State<AppState>,
     Json(body): Json<ImportRecipientsBody>,
 ) -> Result<Json<Value>, ApiError> {
-    if body.text.len() > 5 * 1024 * 1024 {
-        return Err(ApiError::bad("file_too_large", "导入文本超过 5 MB"));
+    let group_id = body.group_id.max(0);
+    if group_id > 0 && state.db.group(group_id).map_err(ApiError::db)?.is_none() {
+        return Err(ApiError::bad("invalid_group", "分组不存在"));
     }
-    let (rows, issues) = recipients::parse_text(&body.text);
+
+    let source;
+    let (rows, issues) = if !body.path.trim().is_empty() {
+        let path = body.path.trim();
+        source = path.to_string();
+        let extension = std::path::Path::new(path)
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(extension.as_str(), "xlsx" | "xls" | "xlsm") {
+            excel::parse_xlsx(path).map_err(|err| ApiError::bad("read_failed", err))?
+        } else {
+            let text = std::fs::read_to_string(path).map_err(|err| {
+                ApiError::bad(
+                    "read_failed",
+                    format!("读取文件失败：{path}（{err}）"),
+                )
+            })?;
+            recipients::parse_text(&text)
+        }
+    } else {
+        source = "<inline>".to_string();
+        recipients::parse_text(&body.text)
+    };
+
+    if rows.is_empty() && issues.is_empty() {
+        return Err(ApiError::bad("empty", "没有可导入的内容"));
+    }
+
     let stats = state
         .db
-        .import_recipients(&rows, body.tags.trim())
+        .import_recipients(&rows, body.tags.trim(), group_id)
         .map_err(ApiError::db)?;
     let issues = issues
         .iter()
@@ -640,9 +695,13 @@ async fn import_recipients(
         .map(|issue| json!({ "line": issue.line, "reason": issue.reason }))
         .collect::<Vec<_>>();
     Ok(Json(json!({
+        "source": source,
+        "group_id": group_id,
         "total": stats.total,
         "added": stats.added,
         "skipped": stats.skipped,
+        "group_added": stats.group_added,
+        "group_skipped": stats.group_skipped,
         "invalid": issues.len(),
         "issues": issues,
     })))
@@ -692,6 +751,78 @@ async fn delete_recipient(
             format!("该收件人已在发送队列中，不能删除：{err}"),
         )),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct GroupBody {
+    name: String,
+}
+
+async fn list_groups(State(state): State<AppState>) -> Result<Json<Vec<GroupDto>>, ApiError> {
+    Ok(Json(state.db.list_groups().map_err(ApiError::db)?))
+}
+
+async fn create_group(
+    State(state): State<AppState>,
+    Json(body): Json<GroupBody>,
+) -> Result<Json<GroupDto>, ApiError> {
+    let name = body.name.trim();
+    if name.is_empty() || name.chars().count() > 40 {
+        return Err(ApiError::bad("invalid_name", "分组名不能为空且不超过 40 字"));
+    }
+    let id = state
+        .db
+        .create_group(name)
+        .map_err(|err| ApiError::bad("duplicate_name", format!("创建分组失败：{err}")))?;
+    let group = state
+        .db
+        .group(id)
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "分组不存在"))?;
+    Ok(Json(group))
+}
+
+async fn rename_group(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<GroupBody>,
+) -> Result<Json<GroupDto>, ApiError> {
+    let name = body.name.trim();
+    if name.is_empty() || name.chars().count() > 40 {
+        return Err(ApiError::bad("invalid_name", "分组名不能为空且不超过 40 字"));
+    }
+    state
+        .db
+        .rename_group(id, name)
+        .map_err(|err| ApiError::bad("duplicate_name", format!("重命名失败：{err}")))?;
+    let group = state
+        .db
+        .group(id)
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "分组不存在"))?;
+    Ok(Json(group))
+}
+
+async fn delete_group(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    match state.db.delete_group(id) {
+        Ok(()) => Ok(Json(json!({ "ok": true }))),
+        Err(err) => Err(ApiError::new(StatusCode::CONFLICT, "in_use", err.to_string())),
+    }
+}
+
+async fn duplicate_group(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<GroupDto>, ApiError> {
+    let group = state
+        .db
+        .duplicate_group(id)
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "分组不存在"))?;
+    Ok(Json(group))
 }
 
 #[derive(Debug, Deserialize)]
@@ -832,7 +963,7 @@ async fn preview_template(
         Some(recipient_id) => state.db.recipient(recipient_id).map_err(ApiError::db)?,
         None => state
             .db
-            .list_recipients("", "", 1, 0)
+            .list_recipients(0, "", "", 1, 0)
             .map_err(ApiError::db)?
             .0
             .into_iter()
@@ -866,6 +997,8 @@ struct CampaignBody {
     name: String,
     template_id: i64,
     sender_ids: Vec<i64>,
+    #[serde(default)]
+    group_id: i64,
     per_sender_cap: Option<i64>,
     gap_seconds: Option<f64>,
     batch_size: Option<i64>,
@@ -890,6 +1023,9 @@ fn validate_campaign_input(
     }
     if state.db.template(body.template_id).map_err(ApiError::db)?.is_none() {
         return Err(ApiError::bad("invalid_template", "模板不存在"));
+    }
+    if body.group_id > 0 && state.db.group(body.group_id).map_err(ApiError::db)?.is_none() {
+        return Err(ApiError::bad("invalid_group", "收件人分组不存在"));
     }
     for id in &body.sender_ids {
         if state.db.sender(*id).map_err(ApiError::db)?.is_none() {
@@ -940,6 +1076,7 @@ async fn create_campaign(
             gap_seconds,
             batch_size,
             batch_interval,
+            body.group_id,
         )
         .map_err(ApiError::db)?;
     let campaign = state
@@ -949,7 +1086,7 @@ async fn create_campaign(
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "任务不存在"))?;
     let recipient_count = state
         .db
-        .eligible_recipients(30)
+        .eligible_recipients(30, body.group_id)
         .map_err(ApiError::db)?
         .len() as i64;
     let estimate = campaigns::estimate(&state.db, &body.sender_ids, per_sender_cap, recipient_count)
@@ -960,6 +1097,8 @@ async fn create_campaign(
 #[derive(Debug, Deserialize)]
 struct EstimateBody {
     sender_ids: Vec<i64>,
+    #[serde(default)]
+    group_id: i64,
     per_sender_cap: Option<i64>,
     recipient_count: Option<i64>,
 }
@@ -979,7 +1118,7 @@ async fn estimate_campaign(
         Some(count) => count,
         None => state
             .db
-            .eligible_recipients(30)
+            .eligible_recipients(30, body.group_id)
             .map_err(ApiError::db)?
             .len() as i64,
     };

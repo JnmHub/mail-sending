@@ -42,6 +42,18 @@ pub struct ImportRecipientStats {
     pub total: usize,
     pub added: usize,
     pub skipped: usize,
+    /// 新增到当前分组的关系数
+    pub group_added: usize,
+    /// 已在该分组
+    pub group_skipped: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupDto {
+    pub id: i64,
+    pub name: String,
+    pub count: i64,
+    pub created_at: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -88,6 +100,7 @@ pub struct CampaignDto {
     pub created_at: f64,
     pub started_at: f64,
     pub finished_at: f64,
+    pub group_id: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -185,6 +198,7 @@ fn campaign_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CampaignDto> {
         created_at: row.get(12)?,
         started_at: row.get(13)?,
         finished_at: row.get(14)?,
+        group_id: row.get(15)?,
     })
 }
 
@@ -258,6 +272,11 @@ impl Db {
         if version < 5 {
             conn.execute_batch(include_str!("../migrations/005_jobs_imap_auto.sql"))?;
             conn.execute_batch("PRAGMA user_version = 5;")?;
+            version = 5;
+        }
+        if version < 6 {
+            conn.execute_batch(include_str!("../migrations/006_recipient_groups.sql"))?;
+            conn.execute_batch("PRAGMA user_version = 6;")?;
         }
         drop(conn);
         // 上次进程中断时 status=sending 的 job 结果未知，按 §17.4 退回队列（Q5）。
@@ -422,12 +441,13 @@ impl Db {
                 insert_new
             })?;
             for cred in credentials {
+                let email = cred.email.trim().to_lowercase();
                 let existed = exists
-                    .query_row([&cred.email], |row| row.get::<_, i64>(0))
+                    .query_row([&email], |row| row.get::<_, i64>(0))
                     .optional()?
                     .is_some();
                 let changed = stmt.execute(params![
-                    cred.email,
+                    email,
                     cred.client_id,
                     cred.refresh_token,
                     ts
@@ -601,6 +621,7 @@ impl Db {
         &self,
         rows: &[crate::recipients::RecipientInput],
         tags: &str,
+        group_id: i64,
     ) -> anyhow::Result<ImportRecipientStats> {
         let mut conn = self.open()?;
         let tx = conn.transaction()?;
@@ -610,17 +631,39 @@ impl Db {
         };
         let ts = now();
         {
-            let mut stmt = tx.prepare(
+            let mut find = tx.prepare("SELECT id FROM recipients WHERE email = ?1")?;
+            let mut insert = tx.prepare(
                 "INSERT OR IGNORE INTO recipients (email, name, tags, state, created_at)
                  VALUES (?1, ?2, ?3, 'pending', ?4)",
             )?;
+            let mut member = tx.prepare(
+                "INSERT OR IGNORE INTO recipient_group_members (group_id, recipient_id)
+                 VALUES (?1, ?2)",
+            )?;
             for row in rows {
+                let email = row.email.trim().to_lowercase();
                 let merged = merge_tags(tags, &row.tags);
-                let changed = stmt.execute(params![row.email, row.name, merged, ts])?;
-                if changed > 0 {
-                    stats.added += 1;
-                } else {
-                    stats.skipped += 1;
+                let existing: Option<i64> = find
+                    .query_row([&email], |row| row.get(0))
+                    .optional()?;
+                let recipient_id = match existing {
+                    Some(id) => {
+                        stats.skipped += 1;
+                        id
+                    }
+                    None => {
+                        insert.execute(params![email, row.name, merged, ts])?;
+                        stats.added += 1;
+                        tx.last_insert_rowid()
+                    }
+                };
+                if group_id > 0 {
+                    let changed = member.execute(params![group_id, recipient_id])?;
+                    if changed > 0 {
+                        stats.group_added += 1;
+                    } else {
+                        stats.group_skipped += 1;
+                    }
                 }
             }
         }
@@ -630,27 +673,35 @@ impl Db {
 
     pub fn list_recipients(
         &self,
+        group_id: i64,
         state: &str,
         query: &str,
         limit: i64,
         offset: i64,
     ) -> anyhow::Result<(Vec<RecipientDto>, i64)> {
         let conn = self.open()?;
+        let in_group = "(?1 = 0 OR EXISTS (SELECT 1 FROM recipient_group_members m \
+                        WHERE m.recipient_id = r.id AND m.group_id = ?1))";
         let total: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM recipients
-             WHERE (?1 = '' OR state = ?1)
-               AND (?2 = '' OR email LIKE '%' || ?2 || '%' OR name LIKE '%' || ?2 || '%')",
-            params![state, query],
+            &format!(
+                "SELECT COUNT(*) FROM recipients r
+                 WHERE {in_group}
+                   AND (?2 = '' OR r.state = ?2)
+                   AND (?3 = '' OR r.email LIKE '%' || ?3 || '%' OR r.name LIKE '%' || ?3 || '%')"
+            ),
+            params![group_id, state, query],
             |row| row.get(0),
         )?;
-        let mut stmt = conn.prepare(
-            "SELECT id, email, name, tags, state, last_sent_at, send_count, last_error, created_at
-             FROM recipients
-             WHERE (?1 = '' OR state = ?1)
-               AND (?2 = '' OR email LIKE '%' || ?2 || '%' OR name LIKE '%' || ?2 || '%')
-             ORDER BY id DESC LIMIT ?3 OFFSET ?4",
-        )?;
-        let rows = stmt.query_map(params![state, query, limit, offset], |row| {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT r.id, r.email, r.name, r.tags, r.state, r.last_sent_at,
+                    r.send_count, r.last_error, r.created_at
+             FROM recipients r
+             WHERE {in_group}
+               AND (?2 = '' OR r.state = ?2)
+               AND (?3 = '' OR r.email LIKE '%' || ?3 || '%' OR r.name LIKE '%' || ?3 || '%')
+             ORDER BY r.id DESC LIMIT ?4 OFFSET ?5"
+        ))?;
+        let rows = stmt.query_map(params![group_id, state, query, limit, offset], |row| {
             Ok(RecipientDto {
                 id: row.get(0)?,
                 email: row.get(1)?,
@@ -691,13 +742,128 @@ impl Db {
         Ok(row)
     }
 
-    pub fn recipient_counts(&self) -> anyhow::Result<Vec<(String, i64)>> {
+    pub fn recipient_counts(&self, group_id: i64) -> anyhow::Result<Vec<(String, i64)>> {
         let conn = self.open()?;
         let mut stmt = conn.prepare(
-            "SELECT state, COUNT(*) FROM recipients GROUP BY state ORDER BY state",
+            "SELECT r.state, COUNT(*)
+             FROM recipients r
+             WHERE (?1 = 0 OR EXISTS (
+                 SELECT 1 FROM recipient_group_members m
+                 WHERE m.recipient_id = r.id AND m.group_id = ?1
+             ))
+             GROUP BY r.state ORDER BY r.state",
         )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let rows = stmt.query_map([group_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_groups(&self) -> anyhow::Result<Vec<GroupDto>> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare(
+            "SELECT g.id, g.name, g.created_at,
+                    (SELECT COUNT(*) FROM recipient_group_members m WHERE m.group_id = g.id)
+             FROM recipient_groups g ORDER BY g.id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(GroupDto {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                count: row.get(3)?,
+                created_at: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn group(&self, id: i64) -> anyhow::Result<Option<GroupDto>> {
+        let conn = self.open()?;
+        let row = conn
+            .query_row(
+                "SELECT g.id, g.name, g.created_at,
+                        (SELECT COUNT(*) FROM recipient_group_members m WHERE m.group_id = g.id)
+                 FROM recipient_groups g WHERE g.id = ?1",
+                [id],
+                |row| {
+                    Ok(GroupDto {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        count: row.get(3)?,
+                        created_at: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn create_group(&self, name: &str) -> anyhow::Result<i64> {
+        let conn = self.open()?;
+        conn.execute(
+            "INSERT INTO recipient_groups (name, created_at) VALUES (?1, ?2)",
+            params![name, now()],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn rename_group(&self, id: i64, name: &str) -> anyhow::Result<bool> {
+        let conn = self.open()?;
+        let changed = conn.execute(
+            "UPDATE recipient_groups SET name = ?2 WHERE id = ?1",
+            params![id, name],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_group(&self, id: i64) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        let used: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM campaigns WHERE group_id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        if used > 0 {
+            anyhow::bail!("该分组已被 {used} 个群发任务引用，不能删除");
+        }
+        conn.execute("DELETE FROM recipient_groups WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn duplicate_group(&self, id: i64) -> anyhow::Result<Option<GroupDto>> {
+        let Some(src) = self.group(id)? else {
+            return Ok(None);
+        };
+        let mut conn = self.open()?;
+        let tx = conn.transaction()?;
+        let base = src.name.split(" 副本").next().unwrap_or(&src.name).trim();
+        let mut n = 1;
+        let new_name = loop {
+            let candidate = if n == 1 {
+                format!("{base} 副本")
+            } else {
+                format!("{base} 副本 {n}")
+            };
+            let exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM recipient_groups WHERE name = ?1",
+                [&candidate],
+                |row| row.get(0),
+            )?;
+            if exists == 0 {
+                break candidate;
+            }
+            n += 1;
+        };
+        tx.execute(
+            "INSERT INTO recipient_groups (name, created_at) VALUES (?1, ?2)",
+            params![new_name, now()],
+        )?;
+        let new_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO recipient_group_members (group_id, recipient_id)
+             SELECT ?1, recipient_id FROM recipient_group_members WHERE group_id = ?2",
+            params![new_id, id],
+        )?;
+        tx.commit()?;
+        self.group(new_id)
     }
 
     pub fn delete_recipient(&self, id: i64) -> anyhow::Result<bool> {
@@ -835,12 +1001,13 @@ impl Db {
         gap_seconds: f64,
         batch_size: i64,
         batch_interval: f64,
+        group_id: i64,
     ) -> anyhow::Result<i64> {
         let conn = self.open()?;
         conn.execute(
             "INSERT INTO campaigns
-             (name, template_id, sender_ids, per_sender_cap, gap_seconds, batch_size, batch_interval, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'draft', ?8)",
+             (name, template_id, sender_ids, per_sender_cap, gap_seconds, batch_size, batch_interval, status, created_at, group_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'draft', ?8, ?9)",
             params![
                 name,
                 template_id,
@@ -849,7 +1016,8 @@ impl Db {
                 gap_seconds,
                 batch_size,
                 batch_interval,
-                now()
+                now(),
+                group_id
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -860,7 +1028,7 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT id, name, template_id, sender_ids, per_sender_cap, gap_seconds,
                     batch_size, batch_interval, status, total, sent, failed,
-                    created_at, started_at, finished_at
+                    created_at, started_at, finished_at, group_id
              FROM campaigns ORDER BY id DESC",
         )?;
         let rows = stmt.query_map([], campaign_from_row)?;
@@ -873,7 +1041,7 @@ impl Db {
             .query_row(
                 "SELECT id, name, template_id, sender_ids, per_sender_cap, gap_seconds,
                         batch_size, batch_interval, status, total, sent, failed,
-                        created_at, started_at, finished_at
+                        created_at, started_at, finished_at, group_id
                  FROM campaigns WHERE id = ?1",
                 [id],
                 campaign_from_row,
@@ -1216,7 +1384,7 @@ impl Db {
             .query_row(
                 "SELECT id, name, template_id, sender_ids, per_sender_cap, gap_seconds,
                         batch_size, batch_interval, status, total, sent, failed,
-                        created_at, started_at, finished_at
+                        created_at, started_at, finished_at, group_id
                  FROM campaigns WHERE status = 'running'
                  ORDER BY started_at, id LIMIT 1",
                 [],
@@ -1237,7 +1405,11 @@ impl Db {
     }
 
     /// 建队列时挑出可发送的收件人：待发/失败、30 天内没发过、没有排队中的 job。
-    pub fn eligible_recipients(&self, dedupe_days: i64) -> anyhow::Result<Vec<RecipientDto>> {
+    pub fn eligible_recipients(
+        &self,
+        dedupe_days: i64,
+        group_id: i64,
+    ) -> anyhow::Result<Vec<RecipientDto>> {
         let conn = self.open()?;
         let cutoff = now() - dedupe_days as f64 * 86_400.0;
         let mut stmt = conn.prepare(
@@ -1246,13 +1418,17 @@ impl Db {
              FROM recipients r
              WHERE r.state IN ('pending', 'failed')
                AND (r.last_sent_at = 0 OR r.last_sent_at < ?1)
+               AND (?2 = 0 OR EXISTS (
+                   SELECT 1 FROM recipient_group_members gm
+                   WHERE gm.recipient_id = r.id AND gm.group_id = ?2
+               ))
                AND NOT EXISTS (
                    SELECT 1 FROM jobs j
                    WHERE j.recipient_id = r.id AND j.status IN ('queued', 'sending')
                )
              ORDER BY r.id",
         )?;
-        let rows = stmt.query_map([cutoff], |row| {
+        let rows = stmt.query_map(params![cutoff, group_id], |row| {
             Ok(RecipientDto {
                 id: row.get(0)?,
                 email: row.get(1)?,

@@ -14,7 +14,7 @@
 | Q4 | refresh_token 存储 | **不做加密**：按规范明文 SQLite（需求方决定） | `docs/open-questions.md` |
 | Q5 | 断点续跑 | 启动时把 `sending` 退回 `queued` 并 `attempts+1`（§17.4）；结果未知可能重发的风险保留 | `db::recover_sending_jobs` |
 | Q6 | HTML 纯文本降级 | 自动用 `templates::html_to_text` 生成；模板仍只存 HTML | `src/templates.rs` |
-| Q7 | 收件人导入/去重 | 一行 `email[,name[,tags]]`，逗号或 Tab；文件内 + DB 双重去重；N 固定 30 天 | `src/recipients.rs` |
+| Q7 | 收件人导入/去重 | 文本/CSV/Excel（自动找邮箱列）、分组与复制、大小写归一；N 固定 30 天 | `src/recipients.rs` + `excel.rs` |
 | Q9 | 暂停/终止语义 | 暂停不打断已取出的 job；终止把剩余 `queued → aborted`，不可恢复 | `scheduler.rs` + `api.rs` |
 | Q11 | 并发模型 | 全局单 worker，任务串行 | `scheduler.rs` |
 | Q13 | 变量校验 | 白名单 `email/name/sender_name/date`，其他变量保存时拒绝 | `templates::validate` |
@@ -48,7 +48,7 @@
 - 规范只说粘贴 / .txt / .csv，`name`、`tags` 可选。
 - 需要定：CSV 是否有表头、列顺序、分隔符；`tags` 是导入级还是行级；N 天去重的 N 是否可配。
 - 建议：一行一个地址；CSV 支持 `email,name,tags` 无表头 + 自动识别表头；N 全局默认 30，可按任务覆盖。
-- 状态：已按「一行 `email[,name[,tags]]`，逗号或 Tab，无表头」实现；N 暂固定 30。
+- 状态：已实现文本/CSV/Excel 导入、分组（含复制）、大小写归一；N 暂固定 30。
 
 ## P1 · 不阻塞但需尽早定
 
