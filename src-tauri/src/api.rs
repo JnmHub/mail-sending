@@ -1435,6 +1435,10 @@ struct CustomerQuery {
     min_score: Option<i32>,
     #[serde(default)]
     max_score: Option<i32>,
+    #[serde(default)]
+    sort_by: String,
+    #[serde(default)]
+    sort_order: String,
     page: Option<i64>,
     page_size: Option<i64>,
 }
@@ -1451,6 +1455,8 @@ impl CustomerQuery {
             created_to: self.created_to,
             min_score: self.min_score,
             max_score: self.max_score,
+            sort_by: self.sort_by.clone(),
+            sort_order: self.sort_order.clone(),
         }
     }
 }
@@ -1469,22 +1475,64 @@ async fn list_sub2api_customers(
     let now = db::now();
     let min_score = filter.min_score.unwrap_or(0);
     let max_score = filter.max_score.unwrap_or(100);
-    let mut scored: Vec<(i32, f64, Value)> = customers
+    let mut scored: Vec<(i32, &'static str, sub2api::ExternalCustomer)> = customers
         .into_iter()
         .filter_map(|customer| {
             let score = sub2api::score(&customer, now);
             if score.total < min_score || score.total > max_score {
                 return None;
             }
-            let mut value = serde_json::to_value(&customer).ok()?;
-            value["score"] = json!(score.total);
-            value["segment"] = json!(score.segment);
-            Some((score.total, customer.last_active_at, value))
+            Some((score.total, score.segment, customer))
         })
         .collect();
+    let sort_by = filter.sort_by.trim();
+    let desc = filter.sort_order.trim() != "asc";
     scored.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+        let mut ordering = match sort_by {
+            "email" => a.2.email.cmp(&b.2.email),
+            "last_active_at" => a
+                .2
+                .last_active_at
+                .partial_cmp(&b.2.last_active_at)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            "last_used_at" => a
+                .2
+                .last_used_at
+                .partial_cmp(&b.2.last_used_at)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            "created_at" => a
+                .2
+                .created_at
+                .partial_cmp(&b.2.created_at)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            "balance" => a
+                .2
+                .balance
+                .partial_cmp(&b.2.balance)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            "total_recharged" => a
+                .2
+                .total_recharged
+                .partial_cmp(&b.2.total_recharged)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            "current_concurrency" => a.2.current_concurrency.cmp(&b.2.current_concurrency),
+            "status" => a.2.status.cmp(&b.2.status),
+            // 默认按评分排序
+            _ => a.0.cmp(&b.0),
+        };
+        if desc {
+            ordering = ordering.reverse();
+        }
+        if sort_by.is_empty() || sort_by == "score" {
+            // 同分时最近活跃的排前面
+            let tie = a
+                .2
+                .last_active_at
+                .partial_cmp(&b.2.last_active_at)
+                .unwrap_or(std::cmp::Ordering::Equal);
+            ordering = ordering.then(if desc { tie.reverse() } else { tie });
+        }
+        ordering.then(a.2.id.cmp(&b.2.id))
     });
     let total = scored.len() as i64;
     let offset = ((page - 1) * page_size) as usize;
@@ -1492,13 +1540,20 @@ async fn list_sub2api_customers(
         .into_iter()
         .skip(offset)
         .take(page_size as usize)
-        .map(|(_, _, value)| value)
+        .filter_map(|(score, segment, customer)| {
+            let mut value = serde_json::to_value(&customer).ok()?;
+            value["score"] = json!(score);
+            value["segment"] = json!(segment);
+            Some(value)
+        })
         .collect();
     Ok(Json(json!({
         "items": items,
         "total": total,
         "page": page,
         "page_size": page_size,
+        "sort_by": if sort_by.is_empty() { "score" } else { sort_by },
+        "sort_order": if desc { "desc" } else { "asc" },
     })))
 }
 

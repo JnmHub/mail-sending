@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   ChevronLeft,
   ChevronRight,
   CircleAlert,
@@ -96,6 +99,8 @@ export function CustomersPage() {
   const [unusedDays, setUnusedDays] = useState("")
   const [createdFrom, setCreatedFrom] = useState("")
   const [createdTo, setCreatedTo] = useState("")
+  const [sortBy, setSortBy] = useState("score")
+  const [sortOrder, setSortOrder] = useState<"asc" | "desc">("desc")
   const [page, setPage] = useState(1)
   const [reloadKey, setReloadKey] = useState(0)
 
@@ -138,6 +143,8 @@ export function CustomersPage() {
       q: query.trim() || undefined,
       status: status === "all" ? undefined : status,
       min_score: Number.isFinite(min) ? min : undefined,
+      sort_by: sortBy,
+      sort_order: sortOrder,
       last_active_before:
         Number.isFinite(activeDays) && activeDays > 0
           ? now - activeDays * 86_400
@@ -157,6 +164,8 @@ export function CustomersPage() {
     unusedDays,
     createdFrom,
     createdTo,
+    sortBy,
+    sortOrder,
   ])
 
   const load = useCallback(async () => {
@@ -195,6 +204,41 @@ export function CustomersPage() {
     setCreatedTo("")
     setPage(1)
     setReloadKey((key) => key + 1)
+  }
+
+  function toggleSort(field: string) {
+    setPage(1)
+    if (sortBy === field) {
+      setSortOrder((current) => (current === "asc" ? "desc" : "asc"))
+    } else {
+      setSortBy(field)
+      setSortOrder(field === "email" || field === "status" ? "asc" : "desc")
+    }
+    setReloadKey((key) => key + 1)
+  }
+
+  function sortableHead(
+    field: string,
+    label: string,
+    align?: "right",
+  ) {
+    const active = sortBy === field
+    const Icon = !active ? ArrowUpDown : sortOrder === "asc" ? ArrowUp : ArrowDown
+    return (
+      <TableHead className={align === "right" ? "text-right" : undefined}>
+        <Button
+          variant="ghost"
+          size="sm"
+          className={`-ml-2 h-7 gap-1 px-1.5 text-xs ${
+            align === "right" ? "ml-auto -mr-2" : ""
+          } ${active ? "text-foreground" : "text-muted-foreground"}`}
+          onClick={() => toggleSort(field)}
+        >
+          {label}
+          <Icon className="size-3" />
+        </Button>
+      </TableHead>
+    )
   }
 
   async function saveSettings() {
@@ -601,7 +645,7 @@ export function CustomersPage() {
                   </Badge>
                 </CardTitle>
                 <CardDescription>
-                  按评分从高到低排序。可按当前筛选条件整体加入收件人分组。
+                  点击列名切换升序/降序，默认按评分从高到低。可按当前筛选条件整体加入收件人分组。
                 </CardDescription>
               </div>
               <div className="flex items-center gap-2">
@@ -665,14 +709,14 @@ export function CustomersPage() {
                           aria-label="全选"
                         />
                       </TableHead>
-                      <TableHead>客户</TableHead>
-                      <TableHead className="w-28">评分</TableHead>
-                      <TableHead>最后活跃</TableHead>
-                      <TableHead>最后使用</TableHead>
-                      <TableHead>注册时间</TableHead>
-                      <TableHead className="text-right">余额 / 充值</TableHead>
-                      <TableHead className="text-right">并发</TableHead>
-                      <TableHead className="w-20">状态</TableHead>
+                      {sortableHead("email", "客户")}
+                      {sortableHead("score", "评分")}
+                      {sortableHead("last_active_at", "最后活跃")}
+                      {sortableHead("last_used_at", "最后使用")}
+                      {sortableHead("created_at", "注册时间")}
+                      {sortableHead("balance", "余额 / 充值", "right")}
+                      {sortableHead("current_concurrency", "并发", "right")}
+                      {sortableHead("status", "状态")}
                     </TableRow>
                   </TableHeader>
                   <TableBody>

@@ -50,6 +50,10 @@ pub struct CustomerFilter {
     pub min_score: Option<i32>,
     #[serde(default)]
     pub max_score: Option<i32>,
+    #[serde(default)]
+    pub sort_by: String,
+    #[serde(default)]
+    pub sort_order: String,
 }
 
 #[derive(Debug, Clone, Copy)]

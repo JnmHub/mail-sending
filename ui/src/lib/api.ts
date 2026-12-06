@@ -317,6 +317,8 @@ export interface CustomerFilters {
   created_to?: number
   min_score?: number
   max_score?: number
+  sort_by?: string
+  sort_order?: "asc" | "desc"
 }
 
 export interface CustomerList {
@@ -324,6 +326,8 @@ export interface CustomerList {
   total: number
   page: number
   page_size: number
+  sort_by?: string
+  sort_order?: "asc" | "desc"
 }
 
 export interface Sub2ApiImportResult {

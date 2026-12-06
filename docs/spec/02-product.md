@@ -754,7 +754,7 @@ Content-Type: application/json
 | `PUT` | `/integrations/sub2api` | `{base_url, api_key?}`；`api_key` 留空表示不修改 |
 | `POST` | `/integrations/sub2api/test` | 拉 1 页验证连接，返回 `{ok, total}` |
 | `POST` | `/integrations/sub2api/sync` | 全量分页拉取并覆盖缓存（单页 100，最多 200 页） |
-| `GET` | `/integrations/sub2api/customers` | 筛选 + 分页：`q / status / role / last_active_before / last_used_before / created_from / created_to / min_score / max_score / page / page_size` |
+| `GET` | `/integrations/sub2api/customers` | 筛选 + 排序 + 分页：`q / status / role / last_active_before / last_used_before / created_from / created_to / min_score / max_score / sort_by / sort_order / page / page_size` |
 | `POST` | `/integrations/sub2api/import` | `{ids[] \| all, group_id, filters?}`；写入收件人与分组 |
 
 上游只读接口：`GET <base_url>/api/v1/admin/users?page=&page_size=100`，鉴权头 `x-api-key: <admin-api-key>`；
@@ -765,6 +765,8 @@ Content-Type: application/json
 - `last_active_before` / `last_used_before`：`last_*_at = 0`（从未活跃/使用）或 `< 阈值`，即「N 天没动过」。
 - `created_from` / `created_to`：注册时间闭区间。
 - `min_score` / `max_score`：评分区间，默认 `0–100`。
+- `sort_by`：`score`（默认）/ `email` / `last_active_at` / `last_used_at` / `created_at` / `balance` / `total_recharged` / `current_concurrency` / `status`；
+  `sort_order` 为 `asc` / `desc`（默认 `desc`）。排序在分页前对全部筛选结果生效。
 
 **活跃评分（满分 100）**：
 
@@ -919,6 +921,7 @@ Content-Type: application/json
 └────────────────────────────────────────────────┘
 勾选后出现批量条：[目标分组▾] [加入所选到分组] [清除]
 客户列表固定高度（60vh）内部滚动，表头吸顶；列宽不足时横向滚动。
+点击“客户/评分/最后活跃/最后使用/注册时间/余额/并发/状态”列头切换升序/降序。
 ```
 
 ### 19.5 优惠券页与发信联调

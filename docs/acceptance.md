@@ -83,6 +83,7 @@
 | 26 | 优惠券规则 CRUD | 新建/编辑/删除/启停，条件与动作完整 | [x] 新建余额券规则；列表/编辑弹窗渲染正常 |
 | 27 | 发信前创建兑换码 | 每人一码、失败重试、不发送无券邮件 | [x] mock 生成 1 码并写入 job；重试生成数仍为 1 |
 | 28 | 个性化正文 | 变量 + 自动文案 + 逐客户手动编辑 | [x] 正文替换 `{{auto_message}}/{{score}}/{{coupon_code}}`；PATCH 单封成功 |
+| 29 | 客户列表排序 | 列头切换升降序，排序后分页 | [x] 余额降序首行 10.00、升序首行 0.00；邮箱/时间/评分均生效 |
 
 ## D. 业务不变量测试（对应 §15 R1–R11）
 
@@ -142,6 +143,7 @@
 | 券码创建 | 任务 start 后 worker `ensure_coupon` | [x] mock 生成 `MOCK-…` 并写入 job；body 占位符被替换 |
 | 券码幂等 | 发信重试/重启 | [x] 同一 `Idempotency-Key` 重试，mock 生成数仍为 1 |
 | 单封编辑 | `PATCH /campaigns/1/jobs/2` | [x] 主题/正文更新成功，状态仍 queued |
+| 客户排序 | `GET /integrations/sub2api/customers?sort_by=&sort_order=` | [x] 余额升降序、邮箱升降序、最后活跃/注册时间、评分、并发均验证 |
 | Tauri 窗口 | `cargo run` | [x] 1280×820，shadcn 界面渲染正常 |
 | 生产构建 | `npm run desktop:build -- --no-bundle` | [x] 嵌入 `ui/dist`，`custom-protocol` 生效 |
 
@@ -196,4 +198,5 @@
 | 2026-12-06 | 生产 CORS PUT 修复 | 通过 | 预检 `OPTIONS` 200，`allow-methods` 含 `PUT`；`PUT /integrations/sub2api` 返回 200 |
 | 2026-12-06 | 提示手动关闭 | 通过 | Toaster 开启 `closeButton`；toast 内出现 `Close toast` 按钮 |
 | 2026-12-06 | 客户列表滚动 | 通过 | 容器 `scrollHeight 2679 > clientHeight 403`，`scrollTop` 可到 600；表头吸顶；横向 `scrollWidth 1080` |
+| 2026-12-06 | 客户列表排序 | 通过 | 点击「余额/充值」列头：降序首行 10.00，再点升序首行 0.00；邮箱、时间、评分排序 API 验证通过 |
 

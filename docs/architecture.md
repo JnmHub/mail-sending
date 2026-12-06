@@ -127,7 +127,7 @@
 | `GET/PUT` | `/api/mailer/integrations/sub2api` | 读取/保存 Base URL + 管理员 API Key（Key 不回传） |
 | `POST` | `/api/mailer/integrations/sub2api/test` | 拉 1 页验证连接，返回用户总数 |
 | `POST` | `/api/mailer/integrations/sub2api/sync` | 全量分页拉取并覆盖缓存 |
-| `GET` | `/api/mailer/integrations/sub2api/customers` | 时间/评分/状态筛选 + 分页 |
+| `GET` | `/api/mailer/integrations/sub2api/customers` | 时间/评分/状态筛选 + 排序 + 分页 |
 | `POST` | `/api/mailer/integrations/sub2api/import` | 勾选或全部筛选结果导入收件人分组 |
 | `GET/POST` | `/api/mailer/coupons/rules` | 优惠券规则列表 / 新建 |
 | `PATCH/DELETE` | `/api/mailer/coupons/rules/{id}` | 修改 / 删除规则 |
