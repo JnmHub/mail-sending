@@ -5,10 +5,11 @@
 - **协议层**：微软个人账号 OAuth2 换票 → SMTP XOAUTH2 投递 → IMAP 核对
 - **产品层**：发件账号池 × 收件人 × 模板 × 配额 → 单收件人队列 → 实时进度
 
-> **当前状态：v0.3 群发闭环 + sub2api 外部客户对接可运行。**
+> **当前状态：v0.3 群发闭环 + sub2api 外部客户 / 优惠券对接可运行。**
 > 已完成：Tauri 窗口、SQLite、账号池、收件人分组与 Excel 导入、模板、群发任务与单 worker 队列、
 > SMTP XOAUTH2 真实投递、配额/冷却/跨日重置、SSE 进度、自动 IMAP Sent 核对、
 > 中英文退信扫描、四类列表多选批量操作、sub2api 客户同步/活跃评分/时间筛选/导入分组、
+> 优惠券规则与发信前自动创建兑换码、逐客户个性化正文与手动编辑、
 > 无边框自定义标题栏、托盘常驻与 NSIS 安装包、shadcn/ui 全界面。
 > 未完成：断点续跑人工确认、代码签名/自动更新。
 
@@ -69,8 +70,9 @@ npm run desktop:build
 
 ```
 src-tauri/          Rust 后端 + Tauri 宿主
-  src/api.rs        REST：账号/收件人/模板/群发/SSE/sub2api
+  src/api.rs        REST：账号/收件人/模板/群发/SSE/sub2api/优惠券
   src/sub2api.rs    sub2api 管理员 API 客户端、缓存与活跃评分
+  src/coupons.rs    优惠券规则匹配、自动文案与券信息
   src/scheduler.rs  单 worker 群发循环
   src/campaigns.rs  容量预估与队列生成
   src/templates.rs  变量校验、渲染、HTML 降级
@@ -86,7 +88,7 @@ src-tauri/          Rust 后端 + Tauri 宿主
   migrations/       001 schema、002 app_meta、003 jobs.from_name
 ui/                 React + Vite + shadcn/ui
   src/App.tsx       页面路由（侧栏）
-  src/pages/        账号池之外的五个页面（含外部客户）
+  src/pages/        账号池之外的六个页面（含外部客户、优惠券）
   src/components/   侧边栏、弹窗、表格、shadcn 组件
 docs/               规范与实现文档
 run/                本地凭据（gitignore，勿提交）
@@ -124,6 +126,8 @@ run/                本地凭据（gitignore，勿提交）
 - [x] 托盘常驻（关闭窗口不退出）与 NSIS 安装包
 - [x] 10 封长跑轮转与 554 冷却真实触发
 - [x] sub2api 客户同步、活跃评分与时间筛选、一键导入收件人分组
+- [x] 优惠券规则（评分/余额/时间条件）与发信前创建 sub2api 兑换码
+- [x] 个性化正文变量、自动文案与逐客户手动编辑
 - [ ] 断点续跑人工确认
 - [ ] 代码签名 / 自动更新
 - [ ] 按 [验收清单](docs/acceptance.md) 完整验收

@@ -1,3 +1,4 @@
+use crate::coupons::CouponRule;
 use crate::credentials::Credential;
 use crate::sub2api::{CustomerFilter, ExternalCustomer};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -102,6 +103,7 @@ pub struct CampaignDto {
     pub started_at: f64,
     pub finished_at: f64,
     pub group_id: i64,
+    pub coupon_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -140,6 +142,32 @@ pub struct JobDto {
     pub sent_at: f64,
     pub recipient_id: i64,
     pub imap_verified: bool,
+    pub coupon_rule_id: i64,
+    pub coupon_type: String,
+    pub coupon_value: f64,
+    pub coupon_validity_days: i64,
+    pub coupon_group_id: Option<i64>,
+    pub coupon_expires_in_days: i64,
+    pub coupon_code: String,
+    pub coupon_status: String,
+    pub coupon_error: String,
+    pub coupon_expires_at: f64,
+    pub coupon_attempts: i64,
+    pub external_user_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JobDetailDto {
+    #[serde(flatten)]
+    pub job: JobDto,
+    pub body: String,
+}
+
+impl From<JobDto> for JobDetailDto {
+    fn from(job: JobDto) -> Self {
+        let body = job.body.clone();
+        Self { job, body }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +181,14 @@ pub struct NewJob {
     pub body: String,
     pub format: String,
     pub scheduled_at: f64,
+    pub coupon_rule_id: i64,
+    pub coupon_type: String,
+    pub coupon_value: f64,
+    pub coupon_validity_days: i64,
+    pub coupon_group_id: Option<i64>,
+    pub coupon_expires_in_days: i64,
+    pub coupon_expires_at: f64,
+    pub external_user_id: i64,
 }
 
 fn merge_tags(global: &str, local: &str) -> String {
@@ -200,6 +236,7 @@ fn campaign_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CampaignDto> {
         started_at: row.get(13)?,
         finished_at: row.get(14)?,
         group_id: row.get(15)?,
+        coupon_enabled: row.get::<_, i64>(16)? != 0,
     })
 }
 
@@ -225,6 +262,34 @@ fn external_customer_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Exter
     })
 }
 
+fn coupon_rule_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CouponRule> {
+    Ok(CouponRule {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        enabled: row.get::<_, i64>(2)? != 0,
+        priority: row.get(3)?,
+        min_score: row.get(4)?,
+        max_score: row.get(5)?,
+        min_balance: row.get(6)?,
+        max_balance: row.get(7)?,
+        min_recharged: row.get(8)?,
+        max_recharged: row.get(9)?,
+        active_days_min: row.get(10)?,
+        active_days_max: row.get(11)?,
+        created_days_min: row.get(12)?,
+        created_days_max: row.get(13)?,
+        require_active: row.get::<_, i64>(14)? != 0,
+        coupon_type: row.get(15)?,
+        value: row.get(16)?,
+        validity_days: row.get(17)?,
+        group_id: row.get(18)?,
+        expires_in_days: row.get(19)?,
+        message: row.get(20)?,
+        created_at: row.get(21)?,
+        updated_at: row.get(22)?,
+    })
+}
+
 fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobDto> {
     Ok(JobDto {
         id: row.get(0)?,
@@ -244,6 +309,18 @@ fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobDto> {
         sent_at: row.get(14)?,
         recipient_id: row.get(15)?,
         imap_verified: row.get::<_, i64>(16)? != 0,
+        coupon_rule_id: row.get(17)?,
+        coupon_type: row.get(18)?,
+        coupon_value: row.get(19)?,
+        coupon_validity_days: row.get(20)?,
+        coupon_group_id: row.get(21)?,
+        coupon_expires_in_days: row.get(22)?,
+        coupon_code: row.get(23)?,
+        coupon_status: row.get(24)?,
+        coupon_error: row.get(25)?,
+        coupon_expires_at: row.get(26)?,
+        coupon_attempts: row.get(27)?,
+        external_user_id: row.get(28)?,
     })
 }
 
@@ -305,6 +382,11 @@ impl Db {
         if version < 7 {
             conn.execute_batch(include_str!("../migrations/007_external_customers.sql"))?;
             conn.execute_batch("PRAGMA user_version = 7;")?;
+            version = 7;
+        }
+        if version < 8 {
+            conn.execute_batch(include_str!("../migrations/008_coupons.sql"))?;
+            conn.execute_batch("PRAGMA user_version = 8;")?;
         }
         drop(conn);
         // 上次进程中断时 status=sending 的 job 结果未知，按 §17.4 退回队列（Q5）。
@@ -1087,12 +1169,13 @@ impl Db {
         batch_size: i64,
         batch_interval: f64,
         group_id: i64,
+        coupon_enabled: bool,
     ) -> anyhow::Result<i64> {
         let conn = self.open()?;
         conn.execute(
             "INSERT INTO campaigns
-             (name, template_id, sender_ids, per_sender_cap, gap_seconds, batch_size, batch_interval, status, created_at, group_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'draft', ?8, ?9)",
+             (name, template_id, sender_ids, per_sender_cap, gap_seconds, batch_size, batch_interval, status, created_at, group_id, coupon_enabled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'draft', ?8, ?9, ?10)",
             params![
                 name,
                 template_id,
@@ -1102,7 +1185,8 @@ impl Db {
                 batch_size,
                 batch_interval,
                 now(),
-                group_id
+                group_id,
+                coupon_enabled as i64
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -1113,7 +1197,7 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT id, name, template_id, sender_ids, per_sender_cap, gap_seconds,
                     batch_size, batch_interval, status, total, sent, failed,
-                    created_at, started_at, finished_at, group_id
+                    created_at, started_at, finished_at, group_id, coupon_enabled
              FROM campaigns ORDER BY id DESC",
         )?;
         let rows = stmt.query_map([], campaign_from_row)?;
@@ -1126,7 +1210,7 @@ impl Db {
             .query_row(
                 "SELECT id, name, template_id, sender_ids, per_sender_cap, gap_seconds,
                         batch_size, batch_interval, status, total, sent, failed,
-                        created_at, started_at, finished_at, group_id
+                        created_at, started_at, finished_at, group_id, coupon_enabled
                  FROM campaigns WHERE id = ?1",
                 [id],
                 campaign_from_row,
@@ -1207,8 +1291,10 @@ impl Db {
             let mut stmt = tx.prepare(
                 "INSERT INTO jobs
                  (campaign_id, recipient_id, sender_id, from_name, to_email, subject, body,
-                  format, status, scheduled_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9)",
+                  format, status, scheduled_at, coupon_rule_id, coupon_type, coupon_value,
+                  coupon_validity_days, coupon_group_id, coupon_expires_in_days,
+                  coupon_expires_at, external_user_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             )?;
             for job in jobs {
                 stmt.execute(params![
@@ -1220,7 +1306,15 @@ impl Db {
                     job.subject,
                     job.body,
                     job.format,
-                    job.scheduled_at
+                    job.scheduled_at,
+                    job.coupon_rule_id,
+                    job.coupon_type,
+                    job.coupon_value,
+                    job.coupon_validity_days,
+                    job.coupon_group_id,
+                    job.coupon_expires_in_days,
+                    job.coupon_expires_at,
+                    job.external_user_id
                 ])?;
             }
         }
@@ -1234,7 +1328,11 @@ impl Db {
             .query_row(
                 "SELECT j.id, j.campaign_id, j.sender_id, COALESCE(s.email, ''), j.to_email,
                         j.subject, j.body, j.from_name, j.format, j.status, j.attempts,
-                        j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id, j.imap_verified
+                        j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id, j.imap_verified,
+                        j.coupon_rule_id, j.coupon_type, j.coupon_value, j.coupon_validity_days,
+                        j.coupon_group_id, j.coupon_expires_in_days, j.coupon_code, j.coupon_status,
+                        j.coupon_error,
+                        j.coupon_expires_at, j.coupon_attempts, j.external_user_id
                  FROM jobs j LEFT JOIN senders s ON s.id = j.sender_id
                  WHERE j.campaign_id = ?1 AND j.status = 'queued' AND j.scheduled_at <= ?2
                  ORDER BY j.scheduled_at, j.id LIMIT 1",
@@ -1288,6 +1386,110 @@ impl Db {
         let conn = self.open()?;
         conn.execute(
             "UPDATE jobs SET status = 'failed', error = ?2 WHERE id = ?1",
+            params![job_id, error],
+        )?;
+        Ok(())
+    }
+
+    pub fn job_detail(
+        &self,
+        campaign_id: i64,
+        job_id: i64,
+    ) -> anyhow::Result<Option<JobDetailDto>> {
+        let conn = self.open()?;
+        let row = conn
+            .query_row(
+                "SELECT j.id, j.campaign_id, j.sender_id, COALESCE(s.email, ''), j.to_email,
+                        j.subject, j.body, j.from_name, j.format, j.status, j.attempts,
+                        j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id,
+                        j.imap_verified, j.coupon_rule_id, j.coupon_type, j.coupon_value,
+                        j.coupon_validity_days, j.coupon_group_id, j.coupon_expires_in_days,
+                        j.coupon_code, j.coupon_status, j.coupon_error,
+                        j.coupon_expires_at, j.coupon_attempts, j.external_user_id
+                 FROM jobs j LEFT JOIN senders s ON s.id = j.sender_id
+                 WHERE j.campaign_id = ?1 AND j.id = ?2",
+                params![campaign_id, job_id],
+                job_from_row,
+            )
+            .optional()?;
+        Ok(row.map(JobDetailDto::from))
+    }
+
+    pub fn update_job_content(
+        &self,
+        campaign_id: i64,
+        job_id: i64,
+        subject: &str,
+        body: &str,
+    ) -> anyhow::Result<bool> {
+        let conn = self.open()?;
+        let changed = conn.execute(
+            "UPDATE jobs SET subject = ?3, body = ?4
+             WHERE campaign_id = ?1 AND id = ?2 AND status = 'queued'",
+            params![campaign_id, job_id, subject, body],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn set_job_coupon_created(
+        &self,
+        job_id: i64,
+        code: &str,
+        expires_at: f64,
+    ) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE jobs
+             SET coupon_code = ?2, coupon_status = 'created', coupon_error = '',
+                 coupon_expires_at = ?3
+             WHERE id = ?1",
+            params![job_id, code, expires_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_job_rendered(&self, job_id: i64, subject: &str, body: &str) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE jobs SET subject = ?2, body = ?3 WHERE id = ?1",
+            params![job_id, subject, body],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_job_coupon_failed(&self, job_id: i64, error: &str) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE jobs SET coupon_status = 'failed', coupon_error = ?2 WHERE id = ?1",
+            params![job_id, error],
+        )?;
+        Ok(())
+    }
+
+    pub fn job_coupon_retry(
+        &self,
+        job_id: i64,
+        at: f64,
+        error: &str,
+    ) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE jobs
+             SET status = 'queued', coupon_status = 'failed', coupon_error = ?2,
+                 coupon_attempts = coupon_attempts + 1, scheduled_at = ?3, error = ?2
+             WHERE id = ?1",
+            params![job_id, error, at],
+        )?;
+        Ok(())
+    }
+
+    pub fn job_coupon_failed(&self, job_id: i64, error: &str) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE jobs
+             SET status = 'failed', coupon_status = 'failed', coupon_error = ?2,
+                 coupon_attempts = coupon_attempts + 1, error = ?2
+             WHERE id = ?1",
             params![job_id, error],
         )?;
         Ok(())
@@ -1380,7 +1582,11 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT j.id, j.campaign_id, j.sender_id, COALESCE(s.email, ''), j.to_email,
                     j.subject, j.body, j.from_name, j.format, j.status, j.attempts,
-                    j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id, j.imap_verified
+                    j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id, j.imap_verified,
+                        j.coupon_rule_id, j.coupon_type, j.coupon_value, j.coupon_validity_days,
+                        j.coupon_group_id, j.coupon_expires_in_days, j.coupon_code, j.coupon_status,
+                        j.coupon_error,
+                        j.coupon_expires_at, j.coupon_attempts, j.external_user_id
              FROM jobs j LEFT JOIN senders s ON s.id = j.sender_id
              WHERE j.campaign_id = ?1 ORDER BY j.id DESC LIMIT ?2",
         )?;
@@ -1397,7 +1603,11 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT j.id, j.campaign_id, j.sender_id, COALESCE(s.email, ''), j.to_email,
                     j.subject, j.body, j.from_name, j.format, j.status, j.attempts,
-                    j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id, j.imap_verified
+                    j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id, j.imap_verified,
+                        j.coupon_rule_id, j.coupon_type, j.coupon_value, j.coupon_validity_days,
+                        j.coupon_group_id, j.coupon_expires_in_days, j.coupon_code, j.coupon_status,
+                        j.coupon_error,
+                        j.coupon_expires_at, j.coupon_attempts, j.external_user_id
              FROM jobs j LEFT JOIN senders s ON s.id = j.sender_id
              WHERE j.campaign_id = ?1 AND j.status = 'sent' AND j.imap_verified = 0
              ORDER BY j.sent_at DESC LIMIT ?2",
@@ -1435,7 +1645,11 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT j.id, j.campaign_id, j.sender_id, COALESCE(s.email, ''), j.to_email,
                     j.subject, j.body, j.from_name, j.format, j.status, j.attempts,
-                    j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id, j.imap_verified
+                    j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id, j.imap_verified,
+                        j.coupon_rule_id, j.coupon_type, j.coupon_value, j.coupon_validity_days,
+                        j.coupon_group_id, j.coupon_expires_in_days, j.coupon_code, j.coupon_status,
+                        j.coupon_error,
+                        j.coupon_expires_at, j.coupon_attempts, j.external_user_id
              FROM jobs j LEFT JOIN senders s ON s.id = j.sender_id
              WHERE j.status = 'sent'
                AND j.imap_verified = 0
@@ -1469,7 +1683,7 @@ impl Db {
             .query_row(
                 "SELECT id, name, template_id, sender_ids, per_sender_cap, gap_seconds,
                         batch_size, batch_interval, status, total, sent, failed,
-                        created_at, started_at, finished_at, group_id
+                        created_at, started_at, finished_at, group_id, coupon_enabled
                  FROM campaigns WHERE status = 'running'
                  ORDER BY started_at, id LIMIT 1",
                 [],
@@ -1670,6 +1884,156 @@ impl Db {
         ))?;
         let rows = stmt.query_map(rusqlite::params_from_iter(ids), external_customer_from_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn external_customer_by_email(
+        &self,
+        email: &str,
+    ) -> anyhow::Result<Option<ExternalCustomer>> {
+        let conn = self.open()?;
+        Ok(conn
+            .query_row(
+                "SELECT id, source, external_id, email, username, role, status, balance,
+                        frozen_balance, total_recharged, current_concurrency, last_active_at,
+                        last_used_at, created_at, updated_at, notes, synced_at
+                 FROM external_customers
+                 WHERE source = 'sub2api' AND email = ?1
+                 LIMIT 1",
+                [email],
+                external_customer_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn list_coupon_rules(&self) -> anyhow::Result<Vec<CouponRule>> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, enabled, priority, min_score, max_score, min_balance,
+                    max_balance, min_recharged, max_recharged, active_days_min,
+                    active_days_max, created_days_min, created_days_max, require_active,
+                    coupon_type, value, validity_days, group_id, expires_in_days, message,
+                    created_at, updated_at
+             FROM coupon_rules
+             ORDER BY priority DESC, id ASC",
+        )?;
+        let rows = stmt.query_map([], coupon_rule_from_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn coupon_rule(&self, id: i64) -> anyhow::Result<Option<CouponRule>> {
+        let conn = self.open()?;
+        Ok(conn
+            .query_row(
+                "SELECT id, name, enabled, priority, min_score, max_score, min_balance,
+                        max_balance, min_recharged, max_recharged, active_days_min,
+                        active_days_max, created_days_min, created_days_max, require_active,
+                        coupon_type, value, validity_days, group_id, expires_in_days, message,
+                        created_at, updated_at
+                 FROM coupon_rules WHERE id = ?1",
+                [id],
+                coupon_rule_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn create_coupon_rule(
+        &self,
+        input: &crate::coupons::CouponRuleInput,
+    ) -> anyhow::Result<i64> {
+        let conn = self.open()?;
+        let now = now();
+        conn.execute(
+            "INSERT INTO coupon_rules
+             (name, enabled, priority, min_score, max_score, min_balance, max_balance,
+              min_recharged, max_recharged, active_days_min, active_days_max,
+              created_days_min, created_days_max, require_active, coupon_type, value,
+              validity_days, group_id, expires_in_days, message, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                     ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+            params![
+                input.name.trim(),
+                input.enabled as i64,
+                input.priority,
+                input.min_score,
+                input.max_score,
+                input.min_balance,
+                input.max_balance,
+                input.min_recharged,
+                input.max_recharged,
+                input.active_days_min,
+                input.active_days_max,
+                input.created_days_min,
+                input.created_days_max,
+                input.require_active as i64,
+                input.coupon_type,
+                input.value,
+                input.validity_days,
+                input.group_id,
+                input.expires_in_days,
+                input.message.trim(),
+                now,
+                now
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn update_coupon_rule(
+        &self,
+        id: i64,
+        input: &crate::coupons::CouponRuleInput,
+    ) -> anyhow::Result<bool> {
+        let conn = self.open()?;
+        let changed = conn.execute(
+            "UPDATE coupon_rules SET
+               name = ?2, enabled = ?3, priority = ?4, min_score = ?5, max_score = ?6,
+               min_balance = ?7, max_balance = ?8, min_recharged = ?9, max_recharged = ?10,
+               active_days_min = ?11, active_days_max = ?12, created_days_min = ?13,
+               created_days_max = ?14, require_active = ?15, coupon_type = ?16, value = ?17,
+               validity_days = ?18, group_id = ?19, expires_in_days = ?20, message = ?21,
+               updated_at = ?22
+             WHERE id = ?1",
+            params![
+                id,
+                input.name.trim(),
+                input.enabled as i64,
+                input.priority,
+                input.min_score,
+                input.max_score,
+                input.min_balance,
+                input.max_balance,
+                input.min_recharged,
+                input.max_recharged,
+                input.active_days_min,
+                input.active_days_max,
+                input.created_days_min,
+                input.created_days_max,
+                input.require_active as i64,
+                input.coupon_type,
+                input.value,
+                input.validity_days,
+                input.group_id,
+                input.expires_in_days,
+                input.message.trim(),
+                now()
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_coupon_rule(&self, id: i64) -> anyhow::Result<bool> {
+        let conn = self.open()?;
+        let changed = conn.execute("DELETE FROM coupon_rules WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn count_enabled_coupon_rules(&self) -> anyhow::Result<i64> {
+        let conn = self.open()?;
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM coupon_rules WHERE enabled = 1",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn count_senders(&self) -> anyhow::Result<i64> {

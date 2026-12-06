@@ -1,6 +1,7 @@
 //! 容量预估与队列生成（规范 §15.1 / §15.2 / §17.2）。
 
 use crate::{
+    coupons,
     db::{self, CampaignDto, Db, NewJob, TemplateDto},
     templates::{self, RenderData},
 };
@@ -105,26 +106,89 @@ pub fn build_jobs(
     }
 
     let now = db::now();
+    let rules = if campaign.coupon_enabled {
+        db.list_coupon_rules().map_err(|err| err.to_string())?
+    } else {
+        Vec::new()
+    };
     let jobs: Vec<NewJob> = recipients
         .iter()
         .enumerate()
         .map(|(index, recipient)| {
             let sender = &senders[index % senders.len()];
-            let data = RenderData::new(
+            let mut data = RenderData::new(
                 &recipient.email,
                 &recipient.name,
                 &template.display_name,
             );
+            let mut coupon_rule_id = 0;
+            let mut coupon_type = String::new();
+            let mut coupon_value = 0.0;
+            let mut coupon_validity_days = 0;
+            let mut coupon_group_id = None;
+            let mut coupon_expires_in_days = 0;
+            let mut coupon_expires_at = 0.0;
+            let mut external_user_id = 0;
+            if !rules.is_empty() {
+                if let Ok(Some(customer)) = db.external_customer_by_email(&recipient.email) {
+                    if let Some(matched) = coupons::pick(&rules, &customer, now) {
+                        let rule = &matched.rule;
+                        coupon_rule_id = rule.id;
+                        coupon_type = rule.coupon_type.clone();
+                        coupon_value = rule.value;
+                        coupon_validity_days = rule.validity_days;
+                        coupon_group_id = rule.group_id;
+                        coupon_expires_in_days = rule.expires_in_days;
+                        coupon_expires_at = 0.0;
+                        external_user_id = customer.external_id;
+                        data.score = matched.score as i32;
+                        data.segment = matched.segment.to_string();
+                        data.balance = format!("{:.2}", customer.balance);
+                        data.recharged = format!("{:.2}", customer.total_recharged);
+                        data.last_active_days = matched.active_days;
+                        data.created_days = matched.created_days;
+                        data.coupon_value = coupons::value_text(rule);
+                        data.coupon_type = coupons::type_text(&rule.coupon_type).to_string();
+                        // 兑换码到期时间在发信前按规则重新计算，避免长任务排到后面时券已过期。
+                        data.coupon_expires = String::new();
+                        data.auto_message = if rule.message.trim().is_empty() {
+                            coupons::default_message(
+                                matched.segment,
+                                &rule.coupon_type,
+                                &data.coupon_value,
+                            )
+                        } else {
+                            templates::render(&rule.message, &data)
+                        };
+                    }
+                }
+            }
+            let mut subject = templates::render(&template.subject, &data);
+            let mut body = templates::render(&template.body, &data);
+            if coupon_rule_id == 0 {
+                // 没有命中券规则时不要给客户留下字面量占位符。
+                subject = subject.replace("{{coupon_code}}", "");
+                body = body.replace("{{coupon_code}}", "");
+                body = body.replace("{{coupon_expires}}", "");
+            }
             NewJob {
                 campaign_id: campaign.id,
                 recipient_id: recipient.id,
                 sender_id: sender.id,
                 from_name: template.display_name.clone(),
                 to_email: recipient.email.clone(),
-                subject: templates::render(&template.subject, &data),
-                body: templates::render(&template.body, &data),
+                subject,
+                body,
                 format: template.format.clone(),
                 scheduled_at: now,
+                coupon_rule_id,
+                coupon_type,
+                coupon_value,
+                coupon_validity_days,
+                coupon_group_id,
+                coupon_expires_in_days,
+                coupon_expires_at,
+                external_user_id,
             }
         })
         .collect();
@@ -196,7 +260,7 @@ mod tests {
         seed(&db);
         let template = db.template(1).unwrap().unwrap();
         let id = db
-            .create_campaign("c", 1, &[1, 2], 2, 3.0, 5, 45.0, 0)
+            .create_campaign("c", 1, &[1, 2], 2, 3.0, 5, 45.0, 0, true)
             .unwrap();
         let campaign = db.campaign(id).unwrap().unwrap();
         let count = build_jobs(&db, &campaign, &template, 30).unwrap();

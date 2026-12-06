@@ -32,8 +32,9 @@
 |---|---|---|---|
 | 配置/路径 | `config.rs` | ✅ | 数据目录、端口、凭据解析顺序 |
 | 凭据解析 | `credentials.rs` | ✅ | 4 字段校验、逐行报告 |
-| 持久化 | `db.rs` + `migrations/` | ✅ | schema v7、WAL、`CHECK`、跨日重置 |
+| 持久化 | `db.rs` + `migrations/` | ✅ | schema v8、WAL、`CHECK`、跨日重置 |
 | 外部客户 | `sub2api.rs` | ✅ | 管理员 API Key、分页拉取、活跃评分、时间筛选 |
+| 优惠券 | `coupons.rs` | ✅ | 规则匹配、自动文案、发信前创建兑换码 |
 | 换票 + 缓存 | `oauth.rs` + `tokens.rs` | ✅ | `consumers` 端点、5 分钟提前量缓存 |
 | SMTP 投递 | `smtp.rs` | ✅ | lettre + STARTTLS + 显式 XOAUTH2 + 单收件人 |
 | 收件人 | `recipients.rs` + `excel.rs` | ✅ | 文本/CSV/Excel 导入、分组、全局去重、退订 |
@@ -41,13 +42,13 @@
 | 队列生成 | `campaigns.rs` | ✅ | 容量预估、按收件人摊平成单地址 job |
 | 调度 | `scheduler.rs` | ✅ | 全局单 worker、配额/冷却/间隔、暂停/终止 |
 | API | `api.rs` | ✅ | 账号/收件人/模板/群发/SSE |
-| GUI | `ui/`（React + shadcn） | ✅ | 六个页面全部可用 |
+| GUI | `ui/`（React + shadcn） | ✅ | 七个页面全部可用 |
 | Verifier | `imap_check.rs` + `verifier.rs` | ✅ | 自动/手动 Sent 核对 + 中英文退信扫描 |
 
 ### 2.1 状态与持久化
 
 - **进程内缓存**：access_token 按 `(sender_id, scope)` 缓存（SMTP / IMAP 分开），提前 5 分钟刷新；发送与核对各用各的 scope。
-- **落盘唯一事实**：`senders`、`recipients`、`templates`、`campaigns`、`jobs`、`events`、`external_customers`；`app_meta` 只存跨日重置日期与 sub2api 连接配置。
+- **落盘唯一事实**：`senders`、`recipients`、`templates`、`campaigns`、`jobs`、`events`、`external_customers`、`coupon_rules`；`app_meta` 只存跨日重置日期与 sub2api 连接配置。
 - **refresh_token 回写**：发送前后任何一次换票，只要返回新值就立即更新 `senders.refresh_token`，并与内存缓存同步（R10）。
 - **单写者**：SQLite 只开一个写连接 / 一个写任务，避免 `database is locked`；读连接可并发（WAL）。
 - **当前实现**：每个请求短连接，`busy_timeout=5s`；后续接入队列时改为单写线程 + 通道。
@@ -128,6 +129,10 @@
 | `POST` | `/api/mailer/integrations/sub2api/sync` | 全量分页拉取并覆盖缓存 |
 | `GET` | `/api/mailer/integrations/sub2api/customers` | 时间/评分/状态筛选 + 分页 |
 | `POST` | `/api/mailer/integrations/sub2api/import` | 勾选或全部筛选结果导入收件人分组 |
+| `GET/POST` | `/api/mailer/coupons/rules` | 优惠券规则列表 / 新建 |
+| `PATCH/DELETE` | `/api/mailer/coupons/rules/{id}` | 修改 / 删除规则 |
+| `GET` | `/api/mailer/campaigns/{id}/jobs/{job_id}` | 单封邮件详情（含 body 与券信息） |
+| `PATCH` | `/api/mailer/campaigns/{id}/jobs/{job_id}` | 修改排队中邮件的主题/正文 |
 
 `test-send` 请求体：`{to, subject, text, html?, display_name?}`。`text` 始终必填；`html` 存在时
 邮件为 `multipart/alternative`（§16.1）。返回 `{ok, message_id, warnings}`，业务失败也返回 200。
@@ -189,19 +194,39 @@
 - **实测**：本机 mock sub2api（120 用户、分页、401 鉴权）完成 连接→同步→筛选→入组 全链路；
   60 分以上 13 人；勾选 2 人导入「默认分组」返回 `added=2, group_added=2`。
 
+### 2.10 优惠券规则与发信前创建（v0.5）
+
+- **规则**：`coupon_rules` 按 `priority DESC, id ASC` 排序，第一条全条件命中即停止。
+  条件包括评分、余额、累计充值、距最后活跃天数、注册天数、是否仅正常账号；`0` 表示不限制。
+- **入队快照**：`campaigns.coupon_enabled` 为真时，对每个收件人按邮箱查 `external_customers`，
+  命中规则就把规则 id / 类型 / 面额 / 订阅天数 / 兑换码有效天数写进 job，并渲染
+  `{{auto_message}}`、`{{score}}`、`{{balance}}` 等客户变量。
+- **延迟变量**：`{{coupon_code}}` 与 `{{coupon_expires}}` 不在入队时替换，等发信前拿到兑换码再替换；
+  这样长任务排到后半段时券不会已过期。未命中规则的 job 会清空这两个占位符。
+- **发信顺序**：挑 job → 挑可用账号 → `ensure_coupon` → 换 SMTP token → 投递。
+  券创建失败时在 `set_job_sending` 之前返回：`job_coupon_retry` 退避重试（最多 3 次），
+  仍失败则 job `failed`，绝不发送无券邮件（R15）。
+- **幂等**：`Idempotency-Key: mailer-job-<job.id>`；成功后 `coupon_code` 落盘，重试直接复用（R16）。
+- **正文持久化**：替换后的 `subject/body` 会写回 job，便于进度弹窗查看和审计。
+- **手动编辑**：`PATCH /campaigns/{id}/jobs/{job_id}` 只允许 `queued`，改完下一封发送时生效。
+- **实测**：mock sub2api 生成兑换码 1 次；job 正文 `{{coupon_code}}` 被替换为 `MOCK-…`；
+  token 失败重试时 mock 生成数仍为 1，确认 `Idempotency-Key` 生效。
+
 ## 3. 关键流程
 
 ### 3.1 发一封信
 
 1. 调度器取 `queued` 且 `scheduled_at <= now` 的 job。
 2. 校验账号：状态、日配额、本次任务配额、冷却、最小间隔（R4–R7）。
-3. 取 token（命中缓存或换票；新 refresh_token 落盘）。
-4. 组信：`From = 显示名 <账号主地址>`、`To = 单地址`、`Date`、`Message-ID`、无 CC/BCC（R1–R3，§6.1）。
-5. SMTP STARTTLS → EHLO ×2 → `AUTH XOAUTH2` → 235 后投递。
-6. 按结果落库：`sent` / `throttled`（账号冷却 24h）/ `failed`（550）/ 重试（transient，指数退避，最多 3 次）。
-7. 写 `events`；更新 `campaigns.sent/failed`；更新 `recipients`。
+3. 若 job 命中优惠券规则：创建或复用兑换码；失败则退避重试，**不进入发信**。
+4. 取 token（命中缓存或换票；新 refresh_token 落盘）。
+5. 用兑换码替换 `{{coupon_code}}/{{coupon_expires}}`，组信：`From = 显示名 <账号主地址>`、`To = 单地址`、`Date`、`Message-ID`、无 CC/BCC（R1–R3，§6.1）。
+6. SMTP STARTTLS → EHLO ×2 → `AUTH XOAUTH2` → 235 后投递。
+7. 按结果落库：`sent` / `throttled`（账号冷却 24h）/ `failed`（550）/ 重试（transient，指数退避，最多 3 次）。
+8. 写 `events`；更新 `campaigns.sent/failed`；更新 `recipients`。
 
-> v0.3 已把第 1–7 步接到 `scheduler.rs`：全局单 worker 挑 job、按配额选号、暂停/终止与 SSE 统计。
+> v0.3 已把第 1–8 步接到 `scheduler.rs`：全局单 worker 挑 job、按配额选号、暂停/终止与 SSE 统计；
+> v0.5 在换票前插入 `ensure_coupon`。
 
 ### 3.2 断点续跑
 

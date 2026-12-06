@@ -25,6 +25,7 @@ import { SenderEditDialog } from "@/components/senders/sender-edit-dialog"
 import { SenderSendDialog } from "@/components/senders/send-dialog"
 import { SenderTable } from "@/components/senders/sender-table"
 import { CampaignsPage } from "@/pages/campaigns-page"
+import { CouponsPage } from "@/pages/coupons-page"
 import { CustomersPage } from "@/pages/customers-page"
 import { LogsPage } from "@/pages/logs-page"
 import { RecipientsPage } from "@/pages/recipients-page"
@@ -347,6 +348,8 @@ export default function App() {
             <CustomersPage />
           ) : page === "templates" ? (
             <TemplatesPage />
+          ) : page === "coupons" ? (
+            <CouponsPage />
           ) : page === "campaigns" ? (
             <CampaignsPage />
           ) : page === "logs" ? (

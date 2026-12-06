@@ -21,6 +21,7 @@
 | Q10 | IMAP 核对 | 自动 + 手动 Sent 核对、中英文退信扫描已实现 | `src/imap_check.rs` + `verifier.rs` |
 | Q12 | 关闭窗口后继续发信 | 关闭 = 隐藏到托盘，worker 继续；托盘「退出」结束进程 | `src/lib.rs` |
 | Q20 | sub2api 对接 | 管理员 API Key（`x-api-key`）读 `/api/v1/admin/users`；客户本地缓存，按时间/评分筛选后显式导入分组 | `src/sub2api.rs` + [architecture.md §2.9](architecture.md#29-sub2api-外部客户v04) |
+| Q21 | 优惠券发放 | 用 sub2api 兑换码（balance/concurrency/subscription/invitation）；规则在入队时匹配，发信前幂等创建 | `src/coupons.rs` + [architecture.md §2.10](architecture.md#210-优惠券规则与发信前创建v05) |
 
 ## P0 · 阻塞完整链路
 
@@ -105,3 +106,4 @@
 - 中文主题/显示名按 RFC 2047 编码，单元测试已断言；收件箱人工确认（B4）仍待做。
 - v0.3 队列在 start 时一次性生成全部收件人 job，配额在调度时按当天计算；与规范 §17.2「只生成当天容量」不同，见 [architecture.md §2.5](architecture.md#25-与规范参考实现的差异)。
 - v0.4 外部客户缓存与发信数据分离：`external_customers` 只读 sub2api，导入分组后才写入 `recipients`；管理员 API Key 与 refresh_token 一样明文存本机（Q4 决定不做加密）。
+- v0.5 优惠券规则只做「匹配 + 发券」，不改写 sub2api 已有余额；兑换码未绑定用户，邮件转发后他人也能兑换，敏感活动应改用直接到账或缩短有效期。

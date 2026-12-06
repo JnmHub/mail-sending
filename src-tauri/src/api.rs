@@ -1,7 +1,8 @@
 use crate::{
-    campaigns, config, credentials,
+    campaigns, config, coupons, credentials,
     db::{
-        self, CampaignDto, CampaignStats, Db, GroupDto, JobDto, SenderDto, TemplateDto,
+        self, CampaignDto, CampaignStats, Db, GroupDto, JobDetailDto, JobDto, SenderDto,
+        TemplateDto,
     },
     excel, imap_check, oauth, recipients, scheduler,
     smtp::{self, SendFailure, SendOutcome},
@@ -125,7 +126,19 @@ pub fn router(state: AppState) -> Router {
         .route("/api/mailer/campaigns/{id}/resume", post(resume_campaign))
         .route("/api/mailer/campaigns/{id}/abort", post(abort_campaign))
         .route("/api/mailer/campaigns/{id}/jobs", get(list_jobs))
+        .route(
+            "/api/mailer/campaigns/{id}/jobs/{job_id}",
+            get(get_campaign_job).patch(patch_campaign_job),
+        )
         .route("/api/mailer/campaigns/{id}/stats", get(campaign_stats))
+        .route(
+            "/api/mailer/coupons/rules",
+            get(list_coupon_rules).post(create_coupon_rule),
+        )
+        .route(
+            "/api/mailer/coupons/rules/{id}",
+            patch(update_coupon_rule).delete(delete_coupon_rule),
+        )
         .route(
             "/api/mailer/campaigns/{id}/check-sent",
             post(check_campaign_sent),
@@ -998,7 +1011,21 @@ async fn preview_template(
     let (email, name) = recipient
         .map(|item| (item.email, item.name))
         .unwrap_or_else(|| ("sample@example.com".to_string(), "示例".to_string()));
-    let data = templates::RenderData::new(&email, &name, &template.display_name);
+    let data = {
+        let mut data = templates::RenderData::new(&email, &name, &template.display_name);
+        data.coupon_code = "SAMPLE-CODE".to_string();
+        data.coupon_value = "10".to_string();
+        data.coupon_type = "余额".to_string();
+        data.coupon_expires = "长期有效".to_string();
+        data.auto_message = coupons::default_message("活跃", "balance", "10");
+        data.score = 72;
+        data.segment = "活跃".to_string();
+        data.balance = "12.50".to_string();
+        data.recharged = "100.00".to_string();
+        data.last_active_days = 2;
+        data.created_days = 45;
+        data
+    };
     let subject = templates::render(&template.subject, &data);
     let body_rendered = templates::render(&template.body, &data);
     let text_preview = if template.format == "html" {
@@ -1028,6 +1055,7 @@ struct CampaignBody {
     gap_seconds: Option<f64>,
     batch_size: Option<i64>,
     batch_interval: Option<f64>,
+    coupon_enabled: Option<bool>,
 }
 
 fn validate_campaign_input(
@@ -1102,6 +1130,7 @@ async fn create_campaign(
             batch_size,
             batch_interval,
             body.group_id,
+            body.coupon_enabled.unwrap_or(true),
         )
         .map_err(ApiError::db)?;
     let campaign = state
@@ -1166,6 +1195,15 @@ async fn start_campaign_by_id(state: &AppState, id: i64) -> Result<CampaignDto, 
         .campaign(id)
         .map_err(ApiError::db)?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "任务不存在"))?;
+    if campaign.coupon_enabled
+        && state
+            .db
+            .count_enabled_coupon_rules()
+            .map_err(ApiError::db)?
+            > 0
+    {
+        sub2api_config(state)?;
+    }
     match campaign.status.as_str() {
         "running" => return Ok(campaign),
         "draft" => {
@@ -1840,6 +1878,135 @@ async fn list_jobs(
     }
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     Ok(Json(state.db.list_jobs(id, limit).map_err(ApiError::db)?))
+}
+
+async fn get_campaign_job(
+    State(state): State<AppState>,
+    Path((campaign_id, job_id)): Path<(i64, i64)>,
+) -> Result<Json<JobDetailDto>, ApiError> {
+    state
+        .db
+        .job_detail(campaign_id, job_id)
+        .map_err(ApiError::db)?
+        .map(Json)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "队列项不存在"))
+}
+
+#[derive(Debug, Deserialize)]
+struct JobPatchBody {
+    subject: Option<String>,
+    body: Option<String>,
+}
+
+async fn patch_campaign_job(
+    State(state): State<AppState>,
+    Path((campaign_id, job_id)): Path<(i64, i64)>,
+    Json(patch): Json<JobPatchBody>,
+) -> Result<Json<JobDetailDto>, ApiError> {
+    let current = state
+        .db
+        .job_detail(campaign_id, job_id)
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "队列项不存在"))?;
+    if current.job.status != "queued" {
+        return Err(ApiError::bad(
+            "invalid_status",
+            "只有排队中的邮件可以编辑；已发送或失败的任务不能修改",
+        ));
+    }
+    let subject = patch
+        .subject
+        .unwrap_or(current.job.subject.clone())
+        .trim()
+        .to_string();
+    let body = patch.body.unwrap_or(current.body.clone());
+    if subject.is_empty() {
+        return Err(ApiError::bad("invalid_subject", "主题不能为空"));
+    }
+    if subject.chars().count() > 300 {
+        return Err(ApiError::bad("invalid_subject", "主题不能超过 300 字"));
+    }
+    if body.trim().is_empty() {
+        return Err(ApiError::bad("invalid_body", "正文不能为空"));
+    }
+    if body.chars().count() > 200_000 {
+        return Err(ApiError::bad("invalid_body", "正文不能超过 20 万字"));
+    }
+    if !state
+        .db
+        .update_job_content(campaign_id, job_id, &subject, &body)
+        .map_err(ApiError::db)?
+    {
+        return Err(ApiError::bad(
+            "invalid_status",
+            "队列项状态已变化，请刷新后重试",
+        ));
+    }
+    state
+        .db
+        .job_detail(campaign_id, job_id)
+        .map_err(ApiError::db)?
+        .map(Json)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "队列项不存在"))
+}
+
+async fn list_coupon_rules(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<coupons::CouponRule>>, ApiError> {
+    Ok(Json(state.db.list_coupon_rules().map_err(ApiError::db)?))
+}
+
+async fn create_coupon_rule(
+    State(state): State<AppState>,
+    Json(input): Json<coupons::CouponRuleInput>,
+) -> Result<Json<coupons::CouponRule>, ApiError> {
+    coupons::validate_input(&input).map_err(|err| ApiError::bad("invalid_rule", err))?;
+    let id = state.db.create_coupon_rule(&input).map_err(ApiError::db)?;
+    state
+        .db
+        .coupon_rule(id)
+        .map_err(ApiError::db)?
+        .map(Json)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "规则不存在"))
+}
+
+async fn update_coupon_rule(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<coupons::CouponRuleInput>,
+) -> Result<Json<coupons::CouponRule>, ApiError> {
+    coupons::validate_input(&input).map_err(|err| ApiError::bad("invalid_rule", err))?;
+    if !state
+        .db
+        .update_coupon_rule(id, &input)
+        .map_err(ApiError::db)?
+    {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "规则不存在",
+        ));
+    }
+    state
+        .db
+        .coupon_rule(id)
+        .map_err(ApiError::db)?
+        .map(Json)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "规则不存在"))
+}
+
+async fn delete_coupon_rule(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    if !state.db.delete_coupon_rule(id).map_err(ApiError::db)? {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "规则不存在",
+        ));
+    }
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn campaign_stats(

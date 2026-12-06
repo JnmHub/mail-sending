@@ -249,13 +249,15 @@ export function TemplatesPage() {
           </Alert>
         ) : null}
 
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-x-1 gap-y-1 text-xs text-muted-foreground">
           <FileText className="size-3.5" />
           模板固定一个发件人显示名；正文支持
           <code className="rounded bg-muted px-1">{"{{email}}"}</code>
           <code className="rounded bg-muted px-1">{"{{name}}"}</code>
           <code className="rounded bg-muted px-1">{"{{sender_name}}"}</code>
           <code className="rounded bg-muted px-1">{"{{date}}"}</code>
+          <code className="rounded bg-muted px-1">{"{{coupon_code}}"}</code>
+          <code className="rounded bg-muted px-1">{"{{auto_message}}"}</code>
         </div>
 
         {selected.size > 0 ? (
@@ -479,7 +481,11 @@ export function TemplatesPage() {
                 }
               />
               <p className="text-xs text-muted-foreground">
-                变量：{"{{email}}"} {"{{name}}"} {"{{sender_name}}"} {"{{date}}"}；其他变量会保存失败。
+                基础：{"{{email}}"} {"{{name}}"} {"{{sender_name}}"} {"{{date}}"}；
+                优惠券：{"{{coupon_code}}"} {"{{coupon_value}}"} {"{{coupon_type}}"}{" "}
+                {"{{coupon_expires}}"} {"{{auto_message}}"}；
+                客户：{"{{score}}"} {"{{segment}}"} {"{{balance}}"} {"{{recharged}}"}{" "}
+                {"{{last_active_days}}"} {"{{created_days}}"}。其他变量会保存失败。
               </p>
             </div>
 

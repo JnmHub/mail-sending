@@ -163,6 +163,7 @@ export interface Campaign {
   template_id: number
   sender_ids: number[]
   group_id: number
+  coupon_enabled: boolean
   per_sender_cap: number
   gap_seconds: number
   batch_size: number
@@ -220,6 +221,22 @@ export interface Job {
   scheduled_at: number
   sent_at: number
   imap_verified: boolean
+  coupon_rule_id: number
+  coupon_type: string
+  coupon_value: number
+  coupon_validity_days: number
+  coupon_group_id: number | null
+  coupon_expires_in_days: number
+  coupon_code: string
+  coupon_status: string
+  coupon_error: string
+  coupon_expires_at: number
+  coupon_attempts: number
+  external_user_id: number
+}
+
+export interface JobDetail extends Job {
+  body: string
 }
 
 export interface CheckSentResult {
@@ -246,6 +263,7 @@ export interface CampaignInput {
   template_id: number
   sender_ids: number[]
   group_id: number
+  coupon_enabled?: boolean
   per_sender_cap: number
   gap_seconds: number
   batch_size: number
@@ -315,6 +333,34 @@ export interface Sub2ApiImportResult {
   group_added: number
   group_skipped: number
 }
+
+export interface CouponRule {
+  id: number
+  name: string
+  enabled: boolean
+  priority: number
+  min_score: number
+  max_score: number
+  min_balance: number
+  max_balance: number
+  min_recharged: number
+  max_recharged: number
+  active_days_min: number
+  active_days_max: number
+  created_days_min: number
+  created_days_max: number
+  require_active: boolean
+  coupon_type: string
+  value: number
+  validity_days: number
+  group_id: number | null
+  expires_in_days: number
+  message: string
+  created_at: number
+  updated_at: number
+}
+
+export type CouponRuleInput = Omit<CouponRule, "id" | "created_at" | "updated_at">
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${BASE}${path}`, {
@@ -474,6 +520,30 @@ export const api = {
     }),
   campaignJobs: (id: number, limit = 100) =>
     request<Job[]>(`/campaigns/${id}/jobs?limit=${limit}`),
+  campaignJob: (campaignId: number, jobId: number) =>
+    request<JobDetail>(`/campaigns/${campaignId}/jobs/${jobId}`),
+  patchCampaignJob: (
+    campaignId: number,
+    jobId: number,
+    patch: { subject?: string; body?: string },
+  ) =>
+    request<JobDetail>(`/campaigns/${campaignId}/jobs/${jobId}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  couponRules: () => request<CouponRule[]>("/coupons/rules"),
+  createCouponRule: (input: CouponRuleInput) =>
+    request<CouponRule>("/coupons/rules", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  updateCouponRule: (id: number, input: CouponRuleInput) =>
+    request<CouponRule>(`/coupons/rules/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }),
+  deleteCouponRule: (id: number) =>
+    request<{ ok: boolean }>(`/coupons/rules/${id}`, { method: "DELETE" }),
   campaignStats: (id: number) =>
     request<CampaignStats>(`/campaigns/${id}/stats`),
   checkCampaignSent: (id: number) =>

@@ -1,11 +1,27 @@
 //! 模板变量、校验与渲染（规范 §16.2 / §16.5）。
 //!
-//! 变量白名单固定为 `email` / `name` / `sender_name` / `date`；
-//! 白名单外的 `{{x}}` 在保存时就报错，避免发出去带字面量。
+//! 变量白名单是固定集合；未知 `{{x}}` 在保存时就报错，避免发出去带字面量。
+//! 优惠券相关变量在生成队列时快照，`coupon_code` 留到发信前再替换。
 
 use chrono::Local;
 
-pub const ALLOWED_VARS: [&str; 4] = ["email", "name", "sender_name", "date"];
+pub const ALLOWED_VARS: [&str; 15] = [
+    "email",
+    "name",
+    "sender_name",
+    "date",
+    "coupon_code",
+    "coupon_value",
+    "coupon_type",
+    "coupon_expires",
+    "auto_message",
+    "score",
+    "segment",
+    "balance",
+    "recharged",
+    "last_active_days",
+    "created_days",
+];
 
 #[derive(Debug, Clone)]
 pub struct RenderData {
@@ -13,6 +29,17 @@ pub struct RenderData {
     pub name: String,
     pub sender_name: String,
     pub date: String,
+    pub coupon_code: String,
+    pub coupon_value: String,
+    pub coupon_type: String,
+    pub coupon_expires: String,
+    pub auto_message: String,
+    pub score: i32,
+    pub segment: String,
+    pub balance: String,
+    pub recharged: String,
+    pub last_active_days: i64,
+    pub created_days: i64,
 }
 
 impl RenderData {
@@ -27,6 +54,17 @@ impl RenderData {
             },
             sender_name: sender_name.to_string(),
             date: Local::now().format("%Y-%m-%d").to_string(),
+            coupon_code: String::new(),
+            coupon_value: String::new(),
+            coupon_type: String::new(),
+            coupon_expires: String::new(),
+            auto_message: String::new(),
+            score: 0,
+            segment: String::new(),
+            balance: "0.00".to_string(),
+            recharged: "0.00".to_string(),
+            last_active_days: 0,
+            created_days: 0,
         }
     }
 }
@@ -105,10 +143,43 @@ pub fn validate(
 }
 
 pub fn render(text: &str, data: &RenderData) -> String {
-    text.replace("{{email}}", &data.email)
+    let rendered = text
+        .replace("{{email}}", &data.email)
         .replace("{{name}}", &data.name)
         .replace("{{sender_name}}", &data.sender_name)
         .replace("{{date}}", &data.date)
+        .replace("{{coupon_value}}", &data.coupon_value)
+        .replace("{{coupon_type}}", &data.coupon_type)
+        .replace("{{auto_message}}", &data.auto_message)
+        .replace("{{score}}", &data.score.to_string())
+        .replace("{{segment}}", &data.segment)
+        .replace("{{balance}}", &data.balance)
+        .replace("{{recharged}}", &data.recharged)
+        .replace("{{last_active_days}}", &data.last_active_days.to_string())
+        .replace("{{created_days}}", &data.created_days.to_string());
+    let rendered = if data.coupon_expires.is_empty() {
+        rendered
+    } else {
+        rendered.replace("{{coupon_expires}}", &data.coupon_expires)
+    };
+    if data.coupon_code.is_empty() {
+        rendered
+    } else {
+        rendered.replace("{{coupon_code}}", &data.coupon_code)
+    }
+}
+
+/// 发信前替换兑换码；`coupon_code` 为空时保留占位符，避免静默发出空券。
+pub fn apply_coupon(text: &str, code: &str, expires: &str) -> String {
+    if code.is_empty() {
+        return text.to_string();
+    }
+    let rendered = text.replace("{{coupon_code}}", code);
+    if expires.is_empty() {
+        rendered
+    } else {
+        rendered.replace("{{coupon_expires}}", expires)
+    }
 }
 
 /// 极简 HTML→纯文本，用于 HTML 模板的强制降级（§16.1）。
@@ -208,5 +279,18 @@ mod tests {
     fn rejects_missing_display_name_and_bad_format() {
         assert!(validate("t", " ", "text", "s", "b").is_err());
         assert!(validate("t", "团队", "markdown", "s", "b").is_err());
+    }
+
+    #[test]
+    fn defers_coupon_placeholders_until_send() {
+        let mut data = RenderData::new("a@b.com", "A", "团队");
+        data.coupon_value = "10".into();
+        data.auto_message = "你好".into();
+        let text = render("券 {{coupon_code}} / {{coupon_value}} / {{coupon_expires}}", &data);
+        assert_eq!(text, "券 {{coupon_code}} / 10 / {{coupon_expires}}");
+
+        let sent = apply_coupon(&text, "CODE-1", "2027-01-05");
+        assert_eq!(sent, "券 CODE-1 / 10 / 2027-01-05");
+        assert!(validate("t", "团队", "text", "{{coupon_code}}", "{{auto_message}}").is_ok());
     }
 }

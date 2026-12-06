@@ -252,6 +252,63 @@ CREATE INDEX idx_external_active ON external_customers(last_active_at, last_used
 - **不进入发信链路**：缓存只用于筛选；真正群发前必须显式导入到某个收件人分组（写入 `recipients` + `recipient_group_members`）。
 - **配置存储**：`app_meta.sub2api_base_url` / `sub2api_admin_key` / `sub2api_last_sync`，仅本机明文保存。
 
+### 14.8 优惠券规则 `coupon_rules` 与 job 快照
+
+```sql
+CREATE TABLE coupon_rules (
+  id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+  name                TEXT    NOT NULL,
+  enabled             INTEGER NOT NULL DEFAULT 1,
+  priority            INTEGER NOT NULL DEFAULT 0,   -- 大的先匹配
+
+  -- 条件；0 表示不限制
+  min_score           INTEGER NOT NULL DEFAULT 0,
+  max_score           INTEGER NOT NULL DEFAULT 100,
+  min_balance         REAL    NOT NULL DEFAULT 0,
+  max_balance         REAL    NOT NULL DEFAULT 0,
+  min_recharged       REAL    NOT NULL DEFAULT 0,
+  max_recharged       REAL    NOT NULL DEFAULT 0,
+  active_days_min     INTEGER NOT NULL DEFAULT 0,   -- 距最后活跃 ≥ N 天
+  active_days_max     INTEGER NOT NULL DEFAULT 0,   -- 距最后活跃 ≤ N 天
+  created_days_min    INTEGER NOT NULL DEFAULT 0,
+  created_days_max    INTEGER NOT NULL DEFAULT 0,
+  require_active      INTEGER NOT NULL DEFAULT 1,
+
+  -- 发券动作
+  coupon_type         TEXT    NOT NULL DEFAULT 'balance',
+                      -- balance | concurrency | subscription | invitation
+  value               REAL    NOT NULL DEFAULT 0,
+  validity_days       INTEGER NOT NULL DEFAULT 0,   -- subscription
+  group_id            INTEGER,                      -- subscription
+  expires_in_days     INTEGER NOT NULL DEFAULT 0,   -- 兑换码有效期
+  message             TEXT    NOT NULL DEFAULT '',  -- 覆盖 {{auto_message}}
+
+  created_at          REAL    NOT NULL,
+  updated_at          REAL    NOT NULL
+);
+
+ALTER TABLE campaigns ADD COLUMN coupon_enabled INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE jobs ADD COLUMN coupon_rule_id         INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN coupon_type            TEXT    NOT NULL DEFAULT '';
+ALTER TABLE jobs ADD COLUMN coupon_value           REAL    NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN coupon_validity_days   INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN coupon_group_id        INTEGER;
+ALTER TABLE jobs ADD COLUMN coupon_expires_in_days INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN coupon_code            TEXT    NOT NULL DEFAULT '';
+ALTER TABLE jobs ADD COLUMN coupon_status          TEXT    NOT NULL DEFAULT '';
+ALTER TABLE jobs ADD COLUMN coupon_error           TEXT    NOT NULL DEFAULT '';
+ALTER TABLE jobs ADD COLUMN coupon_expires_at      REAL    NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN coupon_attempts        INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN external_user_id       INTEGER NOT NULL DEFAULT 0;
+```
+
+- **入队快照**：命中规则时把规则 id、类型、面额、订阅天数/分组、兑换码有效天数写入 job；
+  客户评分/余额/时间字段也在入队时快照进正文。之后改规则不影响已排队的信。
+- **发券时机**：真正调用 sub2api 生成兑换码发生在发信前；`coupon_expires_at` 按发信时间重新计算。
+- **幂等**：请求头 `Idempotency-Key: mailer-job-<job_id>`；重试复用同一 job 的兑换码，不重复创建。
+- **失败策略**：创建失败时该 job 回到队列，最多 3 次；仍失败则 job `failed`，**不会发送不带券的邮件**。
+- **手动编辑**：`queued` 状态的 job 可单独改 `subject/body`；发信时仍会替换 `{{coupon_code}}`。
+
 
 ---
 
@@ -275,6 +332,9 @@ CREATE INDEX idx_external_active ON external_customers(last_active_at, last_used
 | R12 | **外部客户按 `(source, external_id)` 幂等缓存；同步是覆盖式全量快照** | 重复客户 / 已删客户残留 |
 | R13 | **活跃评分满分 100，停用账号 0 分；评分只影响筛选，不绕过 R1–R11** | 评分越权改变发信规则 |
 | R14 | **外部客户必须显式导入分组后才可进入群发** | 未确认名单被误发 |
+| R15 | **命中券规则的 job 必须先拿到兑换码才发送；失败重试不降级为无券邮件** | 客户收到空券/承诺不兑现 |
+| R16 | **兑换码按 job 幂等创建，同一 job 重试不重复发券** | 重复发券 / 超发 |
+| R17 | **兑换码到期时间按发信时间计算** | 长任务后半段发已过期券 |
 
 ### 15.1 配额的两个层级
 
@@ -330,8 +390,21 @@ msg.add_alternative(html_source, subtype='html')
 | `{{name}}` | 收件人姓名（空则用 `{{email}}` 的 @ 前缀） | `105626` |
 | `{{sender_name}}` | 模板的 `display_name` | `TokenAV 团队` |
 | `{{date}}` | 发送日期 | `2026-12-05` |
+| `{{coupon_code}}` | 发信前创建的兑换码 | `MOCK-0001-ABCDEF` |
+| `{{coupon_value}}` | 券面额（订阅为天数） | `10` / `30` |
+| `{{coupon_type}}` | 券类型中文名 | `余额` |
+| `{{coupon_expires}}` | 兑换码到期日 | `2027-01-05` / `长期有效` |
+| `{{auto_message}}` | 按客户分层生成的自动文案 | `感谢你一直以来的活跃支持…` |
+| `{{score}}` | 客户活跃评分 0–100 | `82` |
+| `{{segment}}` | 评分分层 | `高活跃` |
+| `{{balance}}` | 客户当前余额 | `12.50` |
+| `{{recharged}}` | 累计充值 | `100.00` |
+| `{{last_active_days}}` | 距最后活跃天数（从未活跃为 1000000） | `5` |
+| `{{created_days}}` | 注册天数 | `45` |
 
-**渲染时机：入队时渲染一次，存进 `jobs.subject/body`**。这样改模板不影响已排队的信。
+**渲染时机：入队时渲染大部分变量并存进 `jobs.subject/body`**；`{{coupon_code}}` 与
+`{{coupon_expires}}` 例外——它们要等发信前创建兑换码后再替换，避免长任务排到后面时券已过期。
+排队中的邮件可通过 UI 单独修改主题/正文，保存后下一封发送时生效。
 
 ```python
 def render(template, recipient, sender):
@@ -340,6 +413,7 @@ def render(template, recipient, sender):
         'name': recipient['name'] or recipient['email'].split('@')[0],
         'sender_name': template['display_name'],
         'date': time.strftime('%Y-%m-%d'),
+        # 优惠券/客户字段在入队时快照；coupon_code 留到发信前
     }
     def sub(text):
         for key, value in data.items():
@@ -707,6 +781,47 @@ Content-Type: application/json
 
 **筛选 → 群发流程**：同步缓存 → 按时间/评分筛选 → 勾选或「全部筛选结果」导入目标分组 → 在群发任务中选择该分组。
 
+### 18.7 优惠券规则与兑换码
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET/POST` | `/coupons/rules` | 规则列表 / 新建 |
+| `PATCH/DELETE` | `/coupons/rules/{id}` | 修改 / 删除 |
+| `GET` | `/campaigns/{id}/jobs/{job_id}` | 单封邮件详情（含 body、券信息） |
+| `PATCH` | `/campaigns/{id}/jobs/{job_id}` | 修改排队中邮件的 `subject/body` |
+
+上游接口（sub2api 管理员 API）：
+
+```http
+POST <base_url>/api/v1/admin/redeem-codes/generate
+x-api-key: <admin-api-key>
+Idempotency-Key: mailer-job-<job_id>
+Content-Type: application/json
+
+{"count":1,"type":"balance","value":10,"expires_at":"2027-01-05T00:00:00+08:00"}
+```
+
+订阅类型额外传 `group_id` 和 `validity_days`。响应 `data[0].code` 即兑换码。
+注意：生成的兑换码**未绑定用户**，谁拿到都能兑换；邮件只发给目标客户，不要在公开渠道展示。
+
+规则匹配语义：
+
+- 所有条件取交集；`0` 表示不限制（评分上限默认 100）。
+- `active_days_min/max` 是「距最后活跃天数」；从未活跃按 1,000,000 天处理。
+- `created_days_min/max` 是注册天数。
+- 规则按 `priority DESC, id ASC` 排序，第一条命中即停止。
+- `require_active=1` 时只匹配 `status=active` 的客户。
+- `message` 为空时按评分分层生成默认文案；非空时用模板变量渲染后替换 `{{auto_message}}`。
+
+示例：
+
+| 规则 | 条件 | 动作 |
+|---|---|---|
+| 高活跃回馈 | 评分 80–100 | 余额 20 元券，30 天有效 |
+| 沉睡唤醒 | ≥30 天未活跃 | 余额 10 元券，15 天有效 |
+| 新用户礼 | 注册 ≤7 天且余额 0 | 余额 5 元券 |
+| 兜底 | 无其他条件 | 余额 3 元券 |
+
 ---
 
 ## 19. 界面结构
@@ -723,6 +838,8 @@ Content-Type: application/json
 │  → 勾选或按筛选结果导入收件人分组          │
 ├─ 发件模板 ──────────────────────────────┤
 │  列表 / 新建 / 编辑 / 复制 / 预览         │
+├─ 优惠券 ────────────────────────────────┤
+│  规则 CRUD / 优先级 / 条件 / 发券动作     │
 ├─ 群发 ──────────────────────────────────┤
 │  向导：收件人 → 发件账号 → 模板 → 配额     │
 │        → 容量预估 → 预览 → 开始           │
@@ -803,6 +920,25 @@ Content-Type: application/json
 勾选后出现批量条：[目标分组▾] [加入所选到分组] [清除]
 ```
 
+### 19.5 优惠券页与发信联调
+
+```
+┌─ 优惠券规则 ───────────────────────────────────┐
+│ [新建规则]                                     │
+│ 启用  规则        匹配条件       发券动作  优先级│
+│ ☑    高活跃回馈   评分 80–100    余额 20 …   100│
+│ ☑    沉睡唤醒     ≥30 天未活跃   余额 10 …    50│
+└────────────────────────────────────────────────┘
+新建/编辑弹窗：名称 · 优先级 · 启用 · 仅正常账号
+条件：评分 / 余额 / 累计充值 / 未活跃天数 / 注册天数
+动作：类型（余额/并发/订阅/邀请）· 面额 · 订阅分组/天数
+      兑换码有效期 · 自定义自动文案
+```
+
+- 群发创建弹窗增加「按优惠券规则发券」勾选，显示启用规则数。
+- 任务进度弹窗增加「优惠券」列和排队项「编辑」按钮；编辑弹窗可逐客户改主题/正文。
+- 模板编辑页展示全部可用变量；预览用 `SAMPLE-CODE`、示例客户数据渲染。
+
 ---
 
 ## 20. 实现清单
@@ -828,6 +964,9 @@ Content-Type: application/json
 | 15 | sub2api 客户同步 | 管理员 Key 分页拉取并本地缓存 |
 | 16 | 活跃评分与筛选 | 按最后活跃/使用/注册时间/评分筛出目标客户 |
 | 17 | 外部客户导入分组 | 勾选或全部筛选结果一键进入收件人分组 |
+| 18 | 优惠券规则 CRUD | 评分/余额/时间条件，优先级匹配 |
+| 19 | 发信前创建兑换码 | 幂等、失败重试、不发送无券邮件 |
+| 20 | 个性化正文 | 模板变量 + 自动文案 + 逐客户手动编辑 |
 
 ---
 

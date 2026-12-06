@@ -261,9 +261,112 @@ async fn fetch_page(
         .ok_or_else(|| "sub2api 响应缺少 data".to_string())
 }
 
-/// 测试连接，返回用户总数。
-pub async fn test_connection(
+#[derive(Debug, Clone)]
+pub struct GeneratedCoupon {
+    pub code: String,
+    pub expires_at: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct CodesEnvelope {
+    #[serde(default)]
+    code: i64,
+    #[serde(default)]
+    message: String,
+    data: Option<Vec<serde_json::Value>>,
+}
+
+fn parse_generated(body: &str) -> Result<GeneratedCoupon, String> {
+    let envelope: CodesEnvelope =
+        serde_json::from_str(body).map_err(|err| format!("解析兑换码响应失败：{err}"))?;
+    if envelope.code != 0 {
+        return Err(format!(
+            "sub2api 返回错误 {}：{}",
+            envelope.code, envelope.message
+        ));
+    }
+    let first = envelope
+        .data
+        .and_then(|items| items.into_iter().next())
+        .ok_or_else(|| "sub2api 没有返回兑换码".to_string())?;
+    let code = first
+        .get("code")
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if code.is_empty() {
+        return Err("sub2api 返回的兑换码为空".to_string());
+    }
+    Ok(GeneratedCoupon {
+        code,
+        expires_at: parse_time(first.get("expires_at")),
+    })
+}
+
+/// 生成一张未绑定的兑换码。`Idempotency-Key` 由调用方固定传入，
+/// 保证邮件重试时不会重复创建优惠券。
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_redeem_code(
     http: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    idempotency_key: &str,
+    coupon_type: &str,
+    value: f64,
+    validity_days: i64,
+    group_id: Option<i64>,
+    expires_at: f64,
+) -> Result<GeneratedCoupon, String> {
+    let url = format!(
+        "{}/api/v1/admin/redeem-codes/generate",
+        base_url.trim_end_matches('/')
+    );
+    let mut payload = serde_json::json!({
+        "count": 1,
+        "type": coupon_type,
+        "value": value,
+    });
+    if coupon_type == "subscription" {
+        payload["group_id"] = serde_json::json!(group_id);
+        payload["validity_days"] = serde_json::json!(validity_days);
+    }
+    if expires_at > 0.0 {
+        if let Some(time) = chrono::DateTime::from_timestamp(expires_at as i64, 0) {
+            payload["expires_at"] = serde_json::json!(time.to_rfc3339());
+        }
+    }
+    let response = http
+        .post(&url)
+        .header("x-api-key", api_key)
+        .header("Idempotency-Key", idempotency_key)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|err| format!("请求 sub2api 创建兑换码失败：{err}"))?;
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|err| format!("读取 sub2api 响应失败：{err}"))?;
+    if !status.is_success() {
+        let hint = match status.as_u16() {
+            401 | 403 => "管理员 API Key 无效或无权限",
+            404 => "兑换码接口不存在，确认 sub2api 版本",
+            400 => "兑换码参数被拒绝",
+            _ => "sub2api 返回错误",
+        };
+        return Err(format!(
+            "{hint}（HTTP {}）：{}",
+            status.as_u16(),
+            body.chars().take(200).collect::<String>()
+        ));
+    }
+    parse_generated(&body)
+}
+
+/// 测试连接，返回用户总数。
+pub async fn test_connection(    http: &reqwest::Client,
     base_url: &str,
     api_key: &str,
 ) -> Result<i64, String> {

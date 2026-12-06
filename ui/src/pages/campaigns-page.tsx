@@ -7,6 +7,7 @@ import {
   LoaderCircle,
   MoreHorizontal,
   Pause,
+  Pencil,
   Plus,
   ShieldCheck,
   Square,
@@ -22,6 +23,7 @@ import {
   type Estimate,
   type Group,
   type Job,
+  type JobDetail,
   type Sender,
   type Template,
 } from "@/lib/api"
@@ -61,6 +63,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { Textarea } from "@/components/ui/textarea"
 
 const STATUS: Record<string, { label: string; className: string }> = {
   draft: { label: "草稿", className: "text-muted-foreground" },
@@ -79,6 +82,13 @@ const JOB_STATUS: Record<string, string> = {
   aborted: "已终止",
 }
 
+const COUPON_TYPE_LABEL: Record<string, string> = {
+  balance: "余额",
+  concurrency: "并发额度",
+  subscription: "订阅",
+  invitation: "邀请额度",
+}
+
 function formatTime(seconds: number) {
   if (!seconds) return "—"
   return new Date(seconds * 1000).toLocaleString("zh-CN", { hour12: false })
@@ -89,6 +99,7 @@ export function CampaignsPage() {
   const [senders, setSenders] = useState<Sender[]>([])
   const [templates, setTemplates] = useState<Template[]>([])
   const [groups, setGroups] = useState<Group[]>([])
+  const [couponRuleCount, setCouponRuleCount] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
@@ -98,6 +109,7 @@ export function CampaignsPage() {
     group_id: 0,
     per_sender_cap: 4,
     gap_seconds: 3,
+    coupon_enabled: true,
     selected: [] as number[],
   })
   const [estimate, setEstimate] = useState<Estimate | null>(null)
@@ -108,6 +120,10 @@ export function CampaignsPage() {
   const [progressId, setProgressId] = useState<number | null>(null)
   const [stats, setStats] = useState<CampaignStats | null>(null)
   const [jobs, setJobs] = useState<Job[]>([])
+  const [editJob, setEditJob] = useState<JobDetail | null>(null)
+  const [editSubject, setEditSubject] = useState("")
+  const [editBody, setEditBody] = useState("")
+  const [editSaving, setEditSaving] = useState(false)
   const [checkingSent, setCheckingSent] = useState(false)
   const [selected, setSelected] = useState<Set<number>>(new Set())
   const [bulkBusy, setBulkBusy] = useState(false)
@@ -117,17 +133,19 @@ export function CampaignsPage() {
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const [nextCampaigns, nextSenders, nextTemplates, nextGroups] =
+      const [nextCampaigns, nextSenders, nextTemplates, nextGroups, nextRules] =
         await Promise.all([
           api.campaigns(),
           api.senders(),
           api.templates(),
           api.groups(),
+          api.couponRules(),
         ])
       setCampaigns(nextCampaigns)
       setSenders(nextSenders)
       setTemplates(nextTemplates)
       setGroups(nextGroups)
+      setCouponRuleCount(nextRules.filter((rule) => rule.enabled).length)
       setError(null)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -163,6 +181,7 @@ export function CampaignsPage() {
       group_id: groups[0]?.id ?? 0,
       per_sender_cap: 4,
       gap_seconds: 3,
+      coupon_enabled: true,
       selected: usableSenders.map((sender) => sender.id),
     })
     setEstimate(null)
@@ -196,6 +215,7 @@ export function CampaignsPage() {
         template_id: form.template_id,
         sender_ids: form.selected,
         group_id: form.group_id,
+        coupon_enabled: form.coupon_enabled,
         per_sender_cap: form.per_sender_cap,
         gap_seconds: form.gap_seconds,
         batch_size: 5,
@@ -259,6 +279,46 @@ export function CampaignsPage() {
       })
     } finally {
       setCheckingSent(false)
+    }
+  }
+
+  async function openEditJob(job: Job) {
+    if (progressId === null) return
+    try {
+      const detail = await api.campaignJob(progressId, job.id)
+      setEditJob(detail)
+      setEditSubject(detail.subject)
+      setEditBody(detail.body)
+    } catch (err) {
+      toast.error("读取邮件失败", {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  async function saveEditJob() {
+    if (progressId === null || !editJob) return
+    setEditSaving(true)
+    try {
+      const updated = await api.patchCampaignJob(progressId, editJob.id, {
+        subject: editSubject,
+        body: editBody,
+      })
+      setJobs((current) =>
+        current.map((job) =>
+          job.id === updated.id ? { ...job, subject: updated.subject } : job,
+        ),
+      )
+      toast.success("已保存，下一封发送时使用新正文", {
+        description: `收件人 ${editJob.to_email}`,
+      })
+      setEditJob(null)
+    } catch (err) {
+      toast.error("保存失败", {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setEditSaving(false)
     }
   }
 
@@ -493,7 +553,7 @@ export function CampaignsPage() {
                           <div className="flex flex-col gap-0.5">
                             <span className="font-medium">{campaign.name}</span>
                             <span className="text-xs text-muted-foreground">
-                              分组 {groups.find((group) => group.id === campaign.group_id)?.name ?? "全部"} · 模板 #{campaign.template_id} · {campaign.sender_ids.length} 个账号 · 单账号 {campaign.per_sender_cap} 封
+                              分组 {groups.find((group) => group.id === campaign.group_id)?.name ?? "全部"} · 模板 #{campaign.template_id} · {campaign.sender_ids.length} 个账号 · 单账号 {campaign.per_sender_cap} 封{campaign.coupon_enabled ? " · 发券" : ""}
                             </span>
                           </div>
                         </TableCell>
@@ -656,6 +716,24 @@ export function CampaignsPage() {
               </Select>
             </div>
 
+            <label className="flex items-start gap-2 rounded-lg border p-3">
+              <Checkbox
+                checked={form.coupon_enabled}
+                onCheckedChange={(checked) =>
+                  setForm({ ...form, coupon_enabled: checked === true })
+                }
+              />
+              <span className="space-y-1">
+                <span className="block text-sm font-medium">
+                  按优惠券规则发券（{couponRuleCount} 条启用规则）
+                </span>
+                <span className="block text-xs text-muted-foreground">
+                  命中规则的客户会在发信前自动创建 sub2api 兑换码；可在模板里使用
+                  {" {{coupon_code}}"}、{"{{coupon_value}}"}、{"{{auto_message}}"} 等变量。
+                </span>
+              </span>
+            </label>
+
             <div className="grid gap-2">
               <div className="flex items-center justify-between">
                 <Label>发件账号（{selectedCount}）</Label>
@@ -814,7 +892,7 @@ export function CampaignsPage() {
         open={progressId !== null}
         onOpenChange={(open) => !open && setProgressId(null)}
       >
-        <DialogContent className="sm:max-w-4xl">
+        <DialogContent className="sm:max-w-5xl">
           <DialogHeader>
             <DialogTitle>{stats?.name ?? "任务进度"}</DialogTitle>
             <DialogDescription>
@@ -859,9 +937,11 @@ export function CampaignsPage() {
                   <TableHead>收件人</TableHead>
                   <TableHead>发件账号</TableHead>
                   <TableHead>状态</TableHead>
+                  <TableHead>优惠券</TableHead>
                   <TableHead>IMAP</TableHead>
                   <TableHead>时间</TableHead>
-                  <TableHead className="min-w-48">错误</TableHead>
+                  <TableHead className="min-w-40">错误</TableHead>
+                  <TableHead className="w-16 text-right">操作</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -873,6 +953,23 @@ export function CampaignsPage() {
                       <Badge variant="outline">
                         {JOB_STATUS[job.status] ?? job.status}
                       </Badge>
+                    </TableCell>
+                    <TableCell className="max-w-40 text-xs">
+                      {job.coupon_code ? (                        <code
+                          className="block truncate rounded bg-muted px-1 py-0.5"
+                          title={job.coupon_code}
+                        >
+                          {job.coupon_code}
+                        </code>
+                      ) : job.coupon_status === "failed" ? (
+                        <span className="text-destructive">
+                          {job.coupon_error || "创建失败"}
+                        </span>
+                      ) : job.coupon_rule_id > 0 ? (
+                        <span className="text-muted-foreground">待创建</span>
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
                     </TableCell>
                     <TableCell>
                       {job.imap_verified ? (
@@ -892,11 +989,23 @@ export function CampaignsPage() {
                     <TableCell className="max-w-72 truncate text-xs text-destructive">
                       {job.error || "—"}
                     </TableCell>
+                    <TableCell className="text-right">
+                      {job.status === "queued" ? (
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          aria-label="编辑正文"
+                          onClick={() => void openEditJob(job)}
+                        >
+                          <Pencil />
+                        </Button>
+                      ) : null}
+                    </TableCell>
                   </TableRow>
                 ))}
                 {jobs.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={6} className="py-8 text-center text-sm text-muted-foreground">
+                    <TableCell colSpan={8} className="py-8 text-center text-sm text-muted-foreground">
                       还没有队列，点「开始」生成。
                     </TableCell>
                   </TableRow>
@@ -904,6 +1013,57 @@ export function CampaignsPage() {
               </TableBody>
             </Table>
           </div>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={editJob !== null}
+        onOpenChange={(open) => !open && setEditJob(null)}
+      >
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>编辑这一封邮件</DialogTitle>
+            <DialogDescription>
+              {editJob?.to_email} · 只影响当前排队项；发送前仍会替换
+              {" {{coupon_code}}"} 等券变量。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-3">
+            <div className="grid gap-2">
+              <Label htmlFor="job-subject">主题</Label>
+              <Input
+                id="job-subject"
+                value={editSubject}
+                onChange={(event) => setEditSubject(event.target.value)}
+              />
+            </div>
+            <div className="grid gap-2">
+              <Label htmlFor="job-body">正文</Label>
+              <Textarea
+                id="job-body"
+                rows={12}
+                value={editBody}
+                onChange={(event) => setEditBody(event.target.value)}
+                className="font-mono text-xs"
+              />
+            </div>
+            {editJob?.coupon_rule_id ? (
+              <p className="text-xs text-muted-foreground">
+                优惠券：{editJob.coupon_code || "待创建"} · 类型{" "}
+                {COUPON_TYPE_LABEL[editJob.coupon_type] ?? editJob.coupon_type} · 面额{" "}
+                {editJob.coupon_value}
+              </p>
+            ) : null}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditJob(null)}>
+              取消
+            </Button>
+            <Button onClick={() => void saveEditJob()} disabled={editSaving}>
+              {editSaving ? <LoaderCircle className="animate-spin" /> : null}
+              保存
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 

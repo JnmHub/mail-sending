@@ -80,6 +80,9 @@
 | 23 | sub2api 连接与同步 | 管理员 Key 分页拉取并缓存 | [x] mock 120 用户一次同步完成；错误 Key 返回 401 提示 |
 | 24 | 活跃评分与时间筛选 | 按最后活跃/使用/注册时间筛出目标 | [x] 60 分以上 13 人；30 天未活跃 + 15 天未使用 + 注册区间组合筛选生效 |
 | 25 | 外部客户导入分组 | 勾选或全部筛选结果一键入组 | [x] 勾选 2 人 → `added=2, group_added=2`；全部筛选结果按评分过滤 |
+| 26 | 优惠券规则 CRUD | 新建/编辑/删除/启停，条件与动作完整 | [x] 新建余额券规则；列表/编辑弹窗渲染正常 |
+| 27 | 发信前创建兑换码 | 每人一码、失败重试、不发送无券邮件 | [x] mock 生成 1 码并写入 job；重试生成数仍为 1 |
+| 28 | 个性化正文 | 变量 + 自动文案 + 逐客户手动编辑 | [x] 正文替换 `{{auto_message}}/{{score}}/{{coupon_code}}`；PATCH 单封成功 |
 
 ## D. 业务不变量测试（对应 §15 R1–R11）
 
@@ -99,13 +102,16 @@
 | R12 外部客户幂等缓存 | 同 ID 重复同步不产生重复行；删除用户后同步应消失 | [x] `UNIQUE(source, external_id)` + 同步后按 `synced_at` 清理 |
 | R13 评分不越权 | 停用账号 0 分；评分只影响列表筛选 | [x] `sub2api::score` 单测（高活跃 100、停用 0） |
 | R14 必须显式入组 | 仅同步缓存不会进入群发候选 | [x] 群发按 `group_id` 取人；导入接口是唯一入口 |
+| R15 无券不发送 | 券创建失败时 job 不进入 SMTP | [x] `ensure_coupon` 在 `set_job_sending` 前返回；失败走 `job_coupon_retry` |
+| R16 券幂等 | 同一 job 重试不重复生成 | [x] `Idempotency-Key: mailer-job-<id>`；mock 生成数保持 1 |
+| R17 到期时间按发信算 | 长任务后半段不能发已过期券 | [x] job 存 `coupon_expires_in_days`，发信前重新计算 `expires_at` |
 
 ## E. 代码骨架验收（v0.3）
 
 | 检查 | 命令 | 状态 |
 |---|---|---|
 | 前端类型检查 + 构建 | `cd ui && npm run build` | [x] 通过 |
-| `cargo test`（健壮性） | `cargo test` | [x] 37 passed（含 Excel/自动核对/中英文退信/sub2api 评分） |
+| `cargo test`（健壮性） | `cargo test` | [x] 41 passed（含 Excel/自动核对/中英文退信/sub2api 评分/优惠券规则） |
 | 无头 API | `MAILER_NO_WINDOW=1 cargo run` 后 `curl /api/mailer/health` | [x] 通过（端口 17395） |
 | 导入 50 个账号 | 前端「导入账号」或 POST `/senders/import` | [x] 新增 50、重复导入 50 条全部跳过 |
 | 单个账号换票 | POST `/senders/{id}/verify` | [x] 49/50 通过；#1 AADSTS70000 |
@@ -127,11 +133,15 @@
 | 554 真实触发 | 账号 2 当天第 5 封 | [x] `OutboundSpamException` → `throttled`，预检直接拒绝 |
 | 关闭到托盘 | 向窗口发 WM_CLOSE | [x] `IsWindowVisible=false`，进程与 API 继续 |
 | 自定义标题栏 | `decorations=false` + 前端 TitleBar | [x] 拖动区/最小化/最大化/关闭；`WS_THICKFRAME` 可缩放 |
-| NSIS 安装包 | `npm run desktop:build` | [x] 5.09 MiB，`target/release/bundle/nsis/` |
-| 六个页面 | 浏览器实测 | [x] 账号/收件人/外部客户/模板/群发/日志均可导航 |
+| NSIS 安装包 | `npm run desktop:build` | [x] 5.13 MiB，`target/release/bundle/nsis/` |
+| 七个页面 | 浏览器实测 | [x] 账号/收件人/外部客户/模板/优惠券/群发/日志均可导航 |
 | sub2api 接口 | `PUT/GET /integrations/sub2api`、`/test`、`/sync` | [x] 保存配置、测试连接 total=120、同步 120 条 |
 | sub2api 筛选 | `GET /integrations/sub2api/customers` | [x] status+时间区间+min_score 返回 13 人，按评分降序 |
 | sub2api 入组 | `POST /integrations/sub2api/import` | [x] 2 人新增并进入「默认分组」，分组计数 0→2 |
+| 优惠券规则 | `GET/POST /coupons/rules`、`PATCH/DELETE` | [x] 新建 1 条余额券；列表回显条件/动作/优先级 |
+| 券码创建 | 任务 start 后 worker `ensure_coupon` | [x] mock 生成 `MOCK-…` 并写入 job；body 占位符被替换 |
+| 券码幂等 | 发信重试/重启 | [x] 同一 `Idempotency-Key` 重试，mock 生成数仍为 1 |
+| 单封编辑 | `PATCH /campaigns/1/jobs/2` | [x] 主题/正文更新成功，状态仍 queued |
 | Tauri 窗口 | `cargo run` | [x] 1280×820，shadcn 界面渲染正常 |
 | 生产构建 | `npm run desktop:build -- --no-bundle` | [x] 嵌入 `ui/dist`，`custom-protocol` 生效 |
 
@@ -177,4 +187,10 @@
 | 2026-12-06 | sub2api 入组 | 通过 | 勾选 2 人导入默认分组，返回 `added=2, group_added=2`；分组计数 2 |
 | 2026-12-06 | 外部客户页 UI | 通过 | 连接卡/筛选区/评分徽章/分页/批量条渲染正常；`npm run build` 通过 |
 | 2026-12-06 | 含外部客户的生产构建 | 通过 | release 42.25s；`mail-sending_0.3.0_x64-setup.exe` 5.09 MiB，已嵌入最新 `ui/dist` |
+| 2026-12-06 | 优惠券规则 CRUD | 通过 | 新建「测试余额券」：评分 0–100、仅正常账号、余额 10 元、券 30 天有效 |
+| 2026-12-06 | 发信前发券 | 通过 | 2 人任务：先创建 1 张 `MOCK-0001-…`，job 正文替换成功；第二封等待账号 |
+| 2026-12-06 | 券码幂等 | 通过 | 重启/重试后 mock `/__stats` 生成数仍为 1，`Idempotency-Key=mailer-job-1` |
+| 2026-12-06 | 逐客户编辑 | 通过 | `PATCH /campaigns/1/jobs/2` 改为「手动主题/手动正文」，返回 200 |
+| 2026-12-06 | 优惠券页 UI | 通过 | 规则表格、启停、编辑弹窗、条件/动作字段渲染正常 |
+| 2026-12-06 | 含优惠券的生产构建 | 通过 | release 42.53s；`mail-sending_0.3.0_x64-setup.exe` 5.13 MiB |
 

@@ -4,6 +4,7 @@ import {
   Mail,
   ScrollText,
   Send,
+  TicketPercent,
   UserRoundSearch,
   Users,
 } from "lucide-react"
@@ -27,6 +28,7 @@ export const NAV_ITEMS = [
   { key: "recipients", title: "收件人", icon: Contact },
   { key: "customers", title: "外部客户", icon: UserRoundSearch },
   { key: "templates", title: "发件模板", icon: LayoutTemplate },
+  { key: "coupons", title: "优惠券", icon: TicketPercent },
   { key: "campaigns", title: "群发任务", icon: Send },
   { key: "logs", title: "发送日志", icon: ScrollText },
 ] as const

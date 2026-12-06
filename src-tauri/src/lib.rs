@@ -1,6 +1,7 @@
 pub mod api;
 pub mod campaigns;
 pub mod config;
+pub mod coupons;
 pub mod credentials;
 pub mod db;
 pub mod excel;

@@ -1,7 +1,7 @@
 # 文档索引
 
-> 文档 v0.4 · 2026-12-06
-> 状态：**群发闭环 + sub2api 外部客户对接已落地**。技术栈：Tauri v2 + axum + React/Vite/Tailwind/shadcn-ui（[ADR-0001](decisions/0001-rust-gui-stack.md)）。
+> 文档 v0.5 · 2026-12-06
+> 状态：**群发闭环 + sub2api 外部客户 / 优惠券对接已落地**。技术栈：Tauri v2 + axum + React/Vite/Tailwind/shadcn-ui（[ADR-0001](decisions/0001-rust-gui-stack.md)）。
 
 ## 规范原文（权威）
 
@@ -16,10 +16,10 @@
 
 | 文档 | 用途 | 状态 |
 |---|---|---|
-| [architecture.md](architecture.md) | 模块边界、数据流、Rust 技术选型 | 已定稿（v0.4） |
+| [architecture.md](architecture.md) | 模块边界、数据流、Rust 技术选型 | 已定稿（v0.5） |
 | [decisions/0001-rust-gui-stack.md](decisions/0001-rust-gui-stack.md) | GUI / 前端 / 通道选型 | 已接受 |
 | [open-questions.md](open-questions.md) | 实现前必须先回答的问题 | 全部已定（Q4 不做加密） |
-| [acceptance.md](acceptance.md) | 可勾选的验收清单 | 群发闭环 + 外部客户已验收 |
+| [acceptance.md](acceptance.md) | 可勾选的验收清单 | 群发闭环 + 外部客户 + 优惠券已验收 |
 
 ## 文档约定
 
@@ -42,7 +42,8 @@
 | 参考实现（Python） | [spec/01 §9](spec/01-protocol.md#9-参考实现) |
 | 坑位清单 | [spec/01 §11](spec/01-protocol.md#11-坑位清单) |
 | 数据模型 SQL | [spec/02 §14](spec/02-product.md#14-数据模型) |
-| 业务不变量 R1–R14 | [spec/02 §15](spec/02-product.md#15-核心业务规则不变量) |
+| 业务不变量 R1–R17 | [spec/02 §15](spec/02-product.md#15-核心业务规则不变量) |
 | sub2api 外部客户 / 活跃评分 | [spec/02 §18.6](spec/02-product.md#186-外部客户sub2api) |
+| 优惠券规则 / 发信前发券 | [spec/02 §18.7](spec/02-product.md#187-优惠券规则与兑换码) |
 | REST API | [spec/02 §18](spec/02-product.md#18-api-设计) |
 | 界面结构 | [spec/02 §19](spec/02-product.md#19-界面结构) |

@@ -5,9 +5,11 @@
 
 use crate::{
     api::AppState,
+    coupons,
     db::{self, CampaignDto, JobDto, SenderDto},
     oauth,
     smtp::{self, SendFailure, SendOutcome},
+    sub2api,
     templates,
     tokens::TokenError,
 };
@@ -51,7 +53,7 @@ pub fn spawn(state: AppState) {
 
 async fn tick(state: &AppState, campaign: &CampaignDto) -> anyhow::Result<Duration> {
     let now = db::now();
-    let Some(job) = state.db.next_queued_job(campaign.id, now)? else {
+    let Some(mut job) = state.db.next_queued_job(campaign.id, now)? else {
         state.db.finish_campaign_if_idle(campaign.id)?;
         return Ok(Duration::from_secs(2));
     };
@@ -63,6 +65,36 @@ async fn tick(state: &AppState, campaign: &CampaignDto) -> anyhow::Result<Durati
         );
         return Ok(Duration::from_secs(30));
     };
+
+    if let Err(detail) = ensure_coupon(state, &mut job).await {
+        let attempts = job.coupon_attempts + 1;
+        if attempts >= 3 {
+            state.db.job_coupon_failed(job.id, &detail)?;
+            state.db.record_recipient_failed(job.recipient_id, &detail)?;
+            state.db.increment_campaign_failed(campaign.id)?;
+            let _ = state.db.insert_event(
+                Some(job.id),
+                Some(sender.id),
+                "error",
+                "coupon_failed",
+                &detail,
+            );
+            tracing::error!("job {} 优惠券创建失败，已停止发送: {detail}", job.id);
+            return Ok(Duration::from_secs(2));
+        }
+        let backoff = 60.0 * attempts as f64;
+        state.db
+            .job_coupon_retry(job.id, db::now() + backoff, &detail)?;
+        let _ = state.db.insert_event(
+            Some(job.id),
+            Some(sender.id),
+            "warn",
+            "coupon_retry",
+            &detail,
+        );
+        tracing::warn!("job {} 优惠券创建失败，第 {attempts} 次重试: {detail}", job.id);
+        return Ok(Duration::from_secs(5));
+    }
 
     state.db.set_job_sending(job.id, sender.id)?;
 
@@ -273,6 +305,69 @@ fn finish_failure(
     }
 }
 
+async fn ensure_coupon(state: &AppState, job: &mut JobDto) -> Result<(), String> {
+    if job.coupon_rule_id <= 0 {
+        return Ok(());
+    }
+    if job.coupon_code.is_empty() {
+        let base_url = state
+            .db
+            .meta_get("sub2api_base_url")
+            .map_err(|err| err.to_string())?
+            .unwrap_or_default();
+        let api_key = state
+            .db
+            .meta_get("sub2api_admin_key")
+            .map_err(|err| err.to_string())?
+            .unwrap_or_default();
+        if base_url.is_empty() || api_key.is_empty() {
+            return Err("优惠券规则已启用，但 sub2api 未配置".to_string());
+        }
+        let expires_at = if job.coupon_expires_in_days > 0 {
+            db::now() + job.coupon_expires_in_days as f64 * 86_400.0
+        } else {
+            job.coupon_expires_at
+        };
+        let generated = sub2api::generate_redeem_code(
+            &state.http,
+            &base_url,
+            &api_key,
+            &format!("mailer-job-{}", job.id),
+            &job.coupon_type,
+            job.coupon_value,
+            job.coupon_validity_days,
+            job.coupon_group_id,
+            expires_at,
+        )
+        .await?;
+        let expires_at = if generated.expires_at > 0.0 {
+            generated.expires_at
+        } else {
+            expires_at
+        };
+        state
+            .db
+            .set_job_coupon_created(job.id, &generated.code, expires_at)
+            .map_err(|err| err.to_string())?;
+        job.coupon_code = generated.code;
+        job.coupon_expires_at = expires_at;
+        job.coupon_status = "created".to_string();
+        job.coupon_error.clear();
+    }
+    let expires = coupons::format_expiry(job.coupon_expires_at);
+    let subject = templates::apply_coupon(&job.subject, &job.coupon_code, &expires);
+    let body = templates::apply_coupon(&job.body, &job.coupon_code, &expires);
+    if subject != job.subject || body != job.body {
+        state
+            .db
+            .update_job_rendered(job.id, &subject, &body)
+            .map_err(|err| err.to_string())?;
+        job.subject = subject;
+        job.body = body;
+    }
+    Ok(())
+}
+
 async fn deliver(job: &JobDto, sender: &SenderDto, token: &str) -> SendOutcome {
     let (text, html) = if job.format == "html" {
         (templates::html_to_text(&job.body), Some(job.body.clone()))
@@ -396,6 +491,18 @@ mod tests {
             sent_at: 0.0,
             recipient_id: 1,
             imap_verified: false,
+            coupon_rule_id: 0,
+            coupon_type: String::new(),
+            coupon_value: 0.0,
+            coupon_validity_days: 0,
+            coupon_group_id: None,
+            coupon_expires_in_days: 0,
+            coupon_code: String::new(),
+            coupon_status: String::new(),
+            coupon_error: String::new(),
+            coupon_expires_at: 0.0,
+            coupon_attempts: 0,
+            external_user_id: 0,
         }
     }
 
