@@ -19,7 +19,6 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarRail,
-  SidebarSeparator,
 } from "@/components/ui/sidebar"
 
 export const NAV_ITEMS = [
@@ -46,7 +45,7 @@ export function AppSidebar({
       collapsible="icon"
       className="top-10 h-[calc(100svh-2.5rem)]"
     >
-      <SidebarHeader className="h-14 justify-center px-2 py-1">
+      <SidebarHeader className="h-14 justify-center border-b px-2 py-1">
         <SidebarMenu>
           <SidebarMenuItem>
             <SidebarMenuButton size="lg" className="pointer-events-none">
@@ -63,7 +62,6 @@ export function AppSidebar({
           </SidebarMenuItem>
         </SidebarMenu>
       </SidebarHeader>
-      <SidebarSeparator />
       <SidebarContent>
         <SidebarGroup>
           <SidebarGroupLabel>工作台</SidebarGroupLabel>
