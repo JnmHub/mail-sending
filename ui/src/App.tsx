@@ -59,7 +59,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { Separator } from "@/components/ui/separator"
 import {
   SidebarInset,
   SidebarProvider,
@@ -353,7 +352,6 @@ export default function App() {
             <>
           <header className="flex h-14 shrink-0 items-center gap-2 border-b px-4">
             <SidebarTrigger className="-ml-1" />
-            <Separator orientation="vertical" className="mr-2 h-4" />
             <div className="flex flex-1 items-center gap-1.5 text-sm">
               <span className="text-muted-foreground">账号池</span>
               <ChevronRight className="size-3.5 text-muted-foreground" />
