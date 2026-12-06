@@ -498,7 +498,7 @@ export default function App() {
               </div>
             ) : null}
 
-            <Card>
+            <Card className="shrink-0">
               <CardHeader>
                 <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
                   <div className="space-y-1">

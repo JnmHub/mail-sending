@@ -304,7 +304,7 @@ export function TemplatesPage() {
             </Button>
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-lg border">
+          <div className="shrink-0 overflow-x-auto rounded-lg border">
             <Table>
               <TableHeader>
                 <TableRow>
