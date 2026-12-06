@@ -312,7 +312,7 @@ export function CampaignsPage() {
         </Button>
       </header>
 
-      <div className="flex flex-1 flex-col gap-4 p-4 lg:p-6">
+      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4 lg:p-6">
         {error ? (
           <Alert variant="destructive">
             <CircleAlert />

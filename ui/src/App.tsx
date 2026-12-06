@@ -229,7 +229,7 @@ export default function App() {
 
   return (
     <TooltipProvider>
-      <div className="flex h-svh flex-col">
+      <div className="flex h-svh flex-col overflow-hidden">
         <TitleBar />
         <SidebarProvider className="min-h-0 flex-1">
         <AppSidebar
@@ -237,7 +237,7 @@ export default function App() {
           onNavigate={setPage}
           senderCount={senders.length}
         />
-        <SidebarInset className="min-w-0">
+        <SidebarInset className="min-h-0 min-w-0 overflow-hidden">
           {page === "recipients" ? (
             <RecipientsPage />
           ) : page === "templates" ? (
@@ -285,7 +285,7 @@ export default function App() {
             </Button>
           </header>
 
-          <div className="flex flex-1 flex-col gap-4 p-4 lg:p-6">
+          <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4 lg:p-6">
             {error ? (
               <Alert variant="destructive">
                 <CircleAlert />
