@@ -11,6 +11,7 @@ import {
   Search,
   Trash2,
   UserPlus,
+  X,
 } from "lucide-react"
 import { toast } from "sonner"
 import {
@@ -83,6 +84,11 @@ export function RecipientsPage() {
   const [groupDialog, setGroupDialog] = useState<"create" | "rename" | null>(null)
   const [groupName, setGroupName] = useState("")
   const [deleteGroupTarget, setDeleteGroupTarget] = useState<Group | null>(null)
+  const [selected, setSelected] = useState<Set<number>>(new Set())
+  const [bulkGroupOpen, setBulkGroupOpen] = useState(false)
+  const [bulkGroupTarget, setBulkGroupTarget] = useState(0)
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false)
+  const [bulkBusy, setBulkBusy] = useState(false)
 
   const loadGroups = useCallback(async () => {
     try {
@@ -254,6 +260,79 @@ export function RecipientsPage() {
 
   const totalPages = data ? Math.max(1, Math.ceil(data.total / PAGE_SIZE)) : 1
 
+  const visibleItems = data?.items ?? []
+  const allSelected =
+    visibleItems.length > 0 &&
+    visibleItems.every((recipient) => selected.has(recipient.id))
+  const someSelected = visibleItems.some((recipient) => selected.has(recipient.id))
+  const selectAllState: boolean | "indeterminate" = allSelected
+    ? true
+    : someSelected
+      ? "indeterminate"
+      : false
+
+  function toggleOne(id: number) {
+    setSelected((current) => {
+      const next = new Set(current)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  function toggleAll(checked: boolean) {
+    setSelected((current) => {
+      const next = new Set(current)
+      if (checked) visibleItems.forEach((item) => next.add(item.id))
+      else visibleItems.forEach((item) => next.delete(item.id))
+      return next
+    })
+  }
+
+  async function runBulk(action: string, groupId?: number) {
+    if (selected.size === 0) return
+    setBulkBusy(true)
+    try {
+      const result = await api.bulkRecipients(
+        [...selected],
+        action,
+        groupId,
+      )
+      toast.success(`批量操作完成：成功 ${result.succeeded}，失败 ${result.failed}`, {
+        description:
+          result.failed > 0
+            ? result.results
+                .filter((item) => !item.ok)
+                .slice(0, 3)
+                .map((item) => `#${item.id}: ${item.error}`)
+                .join("；")
+            : undefined,
+      })
+      setSelected(new Set())
+      await load()
+      await loadGroups()
+    } catch (err) {
+      toast.error("批量操作失败", {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setBulkBusy(false)
+    }
+  }
+
+  async function copySelectedEmails() {
+    const emails = visibleItems
+      .filter((item) => selected.has(item.id))
+      .map((item) => item.email)
+    if (emails.length === 0) return
+    try {
+      await navigator.clipboard.writeText(emails.join("\n"))
+      toast.success(`已复制 ${emails.length} 个邮箱`)
+    } catch {
+      toast.error("复制失败")
+    }
+  }
+
   return (
     <>
       <header className="flex h-14 shrink-0 items-center gap-2 border-b px-4">
@@ -400,6 +479,71 @@ export function RecipientsPage() {
           </div>
         </div>
 
+        {selected.size > 0 ? (
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 px-3 py-2">
+            <span className="text-sm">
+              已选 <span className="font-semibold tabular-nums">{selected.size}</span> 个收件人
+            </span>
+            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={bulkBusy || groups.length === 0}
+                onClick={() => {
+                  setBulkGroupTarget(groups[0]?.id ?? 0)
+                  setBulkGroupOpen(true)
+                }}
+              >
+                <FolderPlus />
+                加入分组
+              </Button>
+              {activeGroup > 0 ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={bulkBusy}
+                  onClick={() => void runBulk("remove_group", activeGroup)}
+                >
+                  移出当前分组
+                </Button>
+              ) : null}
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={bulkBusy}
+                onClick={() => void runBulk("unsubscribe")}
+              >
+                退订
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => void copySelectedEmails()}
+              >
+                <Copy />
+                复制邮箱
+              </Button>
+              <Button
+                size="sm"
+                variant="destructive"
+                disabled={bulkBusy}
+                onClick={() => setBulkDeleteOpen(true)}
+              >
+                <Trash2 />
+                删除
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setSelected(new Set())}
+              >
+                <X />
+                清除
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
         {(data?.items.length ?? 0) === 0 && !loading ? (
           <div className="flex flex-col items-center justify-center gap-3 rounded-lg border border-dashed py-16 text-center">
             <div className="flex size-12 items-center justify-center rounded-full bg-muted">
@@ -421,6 +565,13 @@ export function RecipientsPage() {
             <Table>
               <TableHeader>
                 <TableRow>
+                  <TableHead className="w-10">
+                    <Checkbox
+                      checked={selectAllState}
+                      onCheckedChange={(checked) => toggleAll(checked === true)}
+                      aria-label="全选"
+                    />
+                  </TableHead>
                   <TableHead className="min-w-60">邮箱</TableHead>
                   <TableHead>姓名</TableHead>
                   <TableHead>标签</TableHead>
@@ -432,13 +583,20 @@ export function RecipientsPage() {
               <TableBody>
                 {loading && !data ? (
                   <TableRow>
-                    <TableCell colSpan={6} className="py-10 text-center">
+                    <TableCell colSpan={7} className="py-10 text-center">
                       <LoaderCircle className="mx-auto size-5 animate-spin text-muted-foreground" />
                     </TableCell>
                   </TableRow>
                 ) : (
                   data?.items.map((recipient) => (
                     <TableRow key={recipient.id}>
+                      <TableCell>
+                        <Checkbox
+                          checked={selected.has(recipient.id)}
+                          onCheckedChange={() => toggleOne(recipient.id)}
+                          aria-label={`选择 ${recipient.email}`}
+                        />
+                      </TableCell>
                       <TableCell className="font-medium">{recipient.email}</TableCell>
                       <TableCell>{recipient.name || "—"}</TableCell>
                       <TableCell>
@@ -686,6 +844,74 @@ export function RecipientsPage() {
             </Button>
             <Button variant="destructive" onClick={() => void handleDeleteGroup()}>
               删除分组
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={bulkGroupOpen} onOpenChange={setBulkGroupOpen}>
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>加入分组</DialogTitle>
+            <DialogDescription>
+              把选中的 {selected.size} 个收件人加入目标分组；已存在的成员会跳过。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-2">
+            <Label>目标分组</Label>
+            <Select
+              value={bulkGroupTarget ? String(bulkGroupTarget) : ""}
+              onValueChange={(value) => setBulkGroupTarget(Number(value))}
+            >
+              <SelectTrigger>
+                <SelectValue placeholder="选择分组" />
+              </SelectTrigger>
+              <SelectContent>
+                {groups.map((group) => (
+                  <SelectItem key={group.id} value={String(group.id)}>
+                    {group.name}（{group.count}）
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setBulkGroupOpen(false)}>
+              取消
+            </Button>
+            <Button
+              disabled={bulkBusy || !bulkGroupTarget}
+              onClick={async () => {
+                await runBulk("add_group", bulkGroupTarget)
+                setBulkGroupOpen(false)
+              }}
+            >
+              加入
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={bulkDeleteOpen} onOpenChange={setBulkDeleteOpen}>
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>批量删除收件人？</DialogTitle>
+            <DialogDescription>
+              将删除选中的 {selected.size} 个收件人；已在发送队列中的会被拒绝，并在结果里列出。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setBulkDeleteOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={bulkBusy}
+              onClick={async () => {
+                await runBulk("delete")
+                setBulkDeleteOpen(false)
+              }}
+            >
+              删除
             </Button>
           </DialogFooter>
         </DialogContent>

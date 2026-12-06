@@ -866,6 +866,63 @@ impl Db {
         self.group(new_id)
     }
 
+    pub fn set_senders_enabled(&self, ids: &[i64], enabled: bool) -> anyhow::Result<usize> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare("UPDATE senders SET enabled = ?2 WHERE id = ?1")?;
+        let mut changed = 0;
+        for id in ids {
+            changed += stmt.execute(params![id, enabled])?;
+        }
+        Ok(changed)
+    }
+
+    pub fn set_senders_quota(&self, ids: &[i64], day_quota: i64) -> anyhow::Result<usize> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare("UPDATE senders SET day_quota = ?2 WHERE id = ?1")?;
+        let mut changed = 0;
+        for id in ids {
+            changed += stmt.execute(params![id, day_quota])?;
+        }
+        Ok(changed)
+    }
+
+    pub fn set_recipients_unsubscribed(&self, ids: &[i64]) -> anyhow::Result<usize> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare(
+            "UPDATE recipients SET state = 'unsubscribed' WHERE id = ?1",
+        )?;
+        let mut changed = 0;
+        for id in ids {
+            changed += stmt.execute([id])?;
+        }
+        Ok(changed)
+    }
+
+    pub fn add_group_members(&self, group_id: i64, ids: &[i64]) -> anyhow::Result<usize> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare(
+            "INSERT OR IGNORE INTO recipient_group_members (group_id, recipient_id)
+             VALUES (?1, ?2)",
+        )?;
+        let mut changed = 0;
+        for id in ids {
+            changed += stmt.execute(params![group_id, id])?;
+        }
+        Ok(changed)
+    }
+
+    pub fn remove_group_members(&self, group_id: i64, ids: &[i64]) -> anyhow::Result<usize> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare(
+            "DELETE FROM recipient_group_members WHERE group_id = ?1 AND recipient_id = ?2",
+        )?;
+        let mut changed = 0;
+        for id in ids {
+            changed += stmt.execute(params![group_id, id])?;
+        }
+        Ok(changed)
+    }
+
     pub fn delete_recipient(&self, id: i64) -> anyhow::Result<bool> {
         let conn = self.open()?;
         let changed = conn.execute("DELETE FROM recipients WHERE id = ?1", [id])?;

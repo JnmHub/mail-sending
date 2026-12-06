@@ -68,6 +68,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/mailer/health", get(health))
         .route("/api/mailer/senders", get(list_senders))
         .route("/api/mailer/senders/import", post(import_senders))
+        .route("/api/mailer/senders/bulk", post(bulk_senders))
         .route("/api/mailer/senders/{id}", patch(patch_sender))
         .route("/api/mailer/senders/{id}/verify", post(verify_sender))
         .route("/api/mailer/senders/{id}/test-send", post(test_send))
@@ -89,6 +90,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/mailer/recipients", get(list_recipients))
         .route("/api/mailer/recipients/import", post(import_recipients))
+        .route("/api/mailer/recipients/bulk", post(bulk_recipients))
         .route(
             "/api/mailer/recipients/import-to-unsubscribe",
             post(import_unsubscribe),
@@ -98,6 +100,7 @@ pub fn router(state: AppState) -> Router {
             "/api/mailer/templates",
             get(list_templates).post(create_template),
         )
+        .route("/api/mailer/templates/bulk", post(bulk_templates))
         .route(
             "/api/mailer/templates/{id}",
             patch(update_template).delete(delete_template),
@@ -114,6 +117,7 @@ pub fn router(state: AppState) -> Router {
             "/api/mailer/campaigns",
             get(list_campaigns).post(create_campaign),
         )
+        .route("/api/mailer/campaigns/bulk", post(bulk_campaigns))
         .route("/api/mailer/campaigns/estimate", post(estimate_campaign))
         .route("/api/mailer/campaigns/{id}/start", post(start_campaign))
         .route("/api/mailer/campaigns/{id}/pause", post(pause_campaign))
@@ -1131,13 +1135,18 @@ async fn start_campaign(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<CampaignDto>, ApiError> {
+    let updated = start_campaign_by_id(&state, id).await?;
+    Ok(Json(updated))
+}
+
+async fn start_campaign_by_id(state: &AppState, id: i64) -> Result<CampaignDto, ApiError> {
     let campaign = state
         .db
         .campaign(id)
         .map_err(ApiError::db)?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "任务不存在"))?;
     match campaign.status.as_str() {
-        "running" => return Ok(Json(campaign)),
+        "running" => return Ok(campaign),
         "draft" => {
             let template = state
                 .db
@@ -1158,12 +1167,11 @@ async fn start_campaign(
             ))
         }
     }
-    let updated = state
+    state
         .db
         .campaign(id)
         .map_err(ApiError::db)?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "任务不存在"))?;
-    Ok(Json(updated))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "任务不存在"))
 }
 
 async fn pause_campaign(
@@ -1222,6 +1230,293 @@ async fn abort_campaign(
         .set_campaign_status(id, "aborted")
         .map_err(ApiError::db)?;
     Ok(Json(json!({ "ok": true, "aborted": aborted })))
+}
+
+#[derive(Debug, Deserialize)]
+struct BulkBody {
+    ids: Vec<i64>,
+    action: String,
+    #[serde(default)]
+    group_id: i64,
+    #[serde(default)]
+    day_quota: i64,
+}
+
+fn bulk_payload(succeeded: usize, failed: usize, results: Vec<Value>) -> Json<Value> {
+    Json(json!({
+        "ok": failed == 0,
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": results,
+    }))
+}
+
+fn unique_ids(ids: &[i64]) -> Vec<i64> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+async fn verify_one(state: &AppState, id: i64) -> Result<(), String> {
+    let (_, client_id, refresh_token) = state
+        .db
+        .sender_secret(id)
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "账号不存在".to_string())?;
+    match oauth::refresh_token(&state.http, &client_id, &refresh_token).await {
+        Ok(token) => {
+            state
+                .db
+                .record_verify_ok(id, token.refresh_token.as_deref())
+                .map_err(|err| err.to_string())?;
+            Ok(())
+        }
+        Err(err) => {
+            let code = err.code().unwrap_or("network_error").to_string();
+            let detail = err.detail();
+            let target = match code.as_str() {
+                "invalid_grant" => Some("dead"),
+                "interaction_required" => Some("blocked"),
+                _ => None,
+            };
+            let _ = state.db.record_verify_err(id, target, &detail);
+            Err(format!("{code}: {detail}"))
+        }
+    }
+}
+
+async fn bulk_senders(
+    State(state): State<AppState>,
+    Json(body): Json<BulkBody>,
+) -> Result<Json<Value>, ApiError> {
+    let ids = unique_ids(&body.ids);
+    if ids.is_empty() {
+        return Err(ApiError::bad("empty", "没有选择账号"));
+    }
+    let action = body.action.trim();
+    if action == "quota" && !(0..=50).contains(&body.day_quota) {
+        return Err(ApiError::bad("invalid_quota", "日配额必须在 0–50"));
+    }
+
+    let mut results = Vec::new();
+    let mut succeeded = 0;
+    let mut failed = 0;
+    for id in ids {
+        let outcome: Result<(), String> = match action {
+            "verify" => verify_one(&state, id).await,
+            "enable" | "disable" => state
+                .db
+                .patch_sender(id, None, None, Some(action == "enable"))
+                .map(|changed| {
+                    if !changed {
+                        return Err("账号不存在".to_string());
+                    }
+                    Ok(())
+                })
+                .unwrap_or_else(|err| Err(err.to_string())),
+            "quota" => state
+                .db
+                .patch_sender(id, None, Some(body.day_quota), None)
+                .map(|changed| {
+                    if !changed {
+                        return Err("账号不存在".to_string());
+                    }
+                    Ok(())
+                })
+                .unwrap_or_else(|err| Err(err.to_string())),
+            _ => return Err(ApiError::bad("invalid_action", "不支持的批量操作")),
+        };
+        match outcome {
+            Ok(()) => {
+                succeeded += 1;
+                results.push(json!({ "id": id, "ok": true }));
+            }
+            Err(err) => {
+                failed += 1;
+                results.push(json!({ "id": id, "ok": false, "error": err }));
+            }
+        }
+    }
+    Ok(bulk_payload(succeeded, failed, results))
+}
+
+async fn bulk_recipients(
+    State(state): State<AppState>,
+    Json(body): Json<BulkBody>,
+) -> Result<Json<Value>, ApiError> {
+    let ids = unique_ids(&body.ids);
+    if ids.is_empty() {
+        return Err(ApiError::bad("empty", "没有选择收件人"));
+    }
+    let action = body.action.trim();
+    if matches!(action, "add_group" | "remove_group") {
+        if body.group_id <= 0 || state.db.group(body.group_id).map_err(ApiError::db)?.is_none() {
+            return Err(ApiError::bad("invalid_group", "分组不存在"));
+        }
+    }
+
+    let mut results = Vec::new();
+    let mut succeeded = 0;
+    let mut failed = 0;
+    for id in ids {
+        let outcome: Result<(), String> = match action {
+            "delete" => state
+                .db
+                .delete_recipient(id)
+                .map(|changed| {
+                    if changed {
+                        Ok(())
+                    } else {
+                        Err("收件人不存在".to_string())
+                    }
+                })
+                .unwrap_or_else(|err| Err(format!("已在发送队列中或删除失败：{err}"))),
+            "unsubscribe" => state
+                .db
+                .set_recipients_unsubscribed(&[id])
+                .map(|_| Ok(()))
+                .unwrap_or_else(|err| Err(err.to_string())),
+            "add_group" => state
+                .db
+                .add_group_members(body.group_id, &[id])
+                .map(|_| Ok(()))
+                .unwrap_or_else(|err| Err(err.to_string())),
+            "remove_group" => state
+                .db
+                .remove_group_members(body.group_id, &[id])
+                .map(|_| Ok(()))
+                .unwrap_or_else(|err| Err(err.to_string())),
+            _ => return Err(ApiError::bad("invalid_action", "不支持的批量操作")),
+        };
+        match outcome {
+            Ok(()) => {
+                succeeded += 1;
+                results.push(json!({ "id": id, "ok": true }));
+            }
+            Err(err) => {
+                failed += 1;
+                results.push(json!({ "id": id, "ok": false, "error": err }));
+            }
+        }
+    }
+    Ok(bulk_payload(succeeded, failed, results))
+}
+
+async fn bulk_templates(
+    State(state): State<AppState>,
+    Json(body): Json<BulkBody>,
+) -> Result<Json<Value>, ApiError> {
+    let ids = unique_ids(&body.ids);
+    if ids.is_empty() {
+        return Err(ApiError::bad("empty", "没有选择模板"));
+    }
+    let action = body.action.trim();
+
+    let mut results = Vec::new();
+    let mut succeeded = 0;
+    let mut failed = 0;
+    for id in ids {
+        let outcome: Result<Value, String> = match action {
+            "duplicate" => state
+                .db
+                .duplicate_template(id)
+                .map_err(|err| err.to_string())
+                .and_then(|group| {
+                    group
+                        .map(|template| json!({ "id": template.id, "name": template.name }))
+                        .ok_or_else(|| "模板不存在".to_string())
+                }),
+            "delete" => state
+                .db
+                .delete_template(id)
+                .map_err(|err| format!("被任务引用或删除失败：{err}"))
+                .and_then(|changed| {
+                    if changed {
+                        Ok(json!({ "id": id }))
+                    } else {
+                        Err("模板不存在".to_string())
+                    }
+                }),
+            _ => return Err(ApiError::bad("invalid_action", "不支持的批量操作")),
+        };
+        match outcome {
+            Ok(extra) => {
+                succeeded += 1;
+                results.push(json!({ "id": id, "ok": true, "data": extra }));
+            }
+            Err(err) => {
+                failed += 1;
+                results.push(json!({ "id": id, "ok": false, "error": err }));
+            }
+        }
+    }
+    Ok(bulk_payload(succeeded, failed, results))
+}
+
+async fn bulk_campaigns(
+    State(state): State<AppState>,
+    Json(body): Json<BulkBody>,
+) -> Result<Json<Value>, ApiError> {
+    let ids = unique_ids(&body.ids);
+    if ids.is_empty() {
+        return Err(ApiError::bad("empty", "没有选择任务"));
+    }
+    let action = body.action.trim();
+
+    let mut results = Vec::new();
+    let mut succeeded = 0;
+    let mut failed = 0;
+    for id in ids {
+        let outcome: Result<(), String> = match action {
+            "start" | "resume" => start_campaign_by_id(&state, id)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.detail),
+            "pause" => state
+                .db
+                .campaign(id)
+                .map_err(|err| err.to_string())
+                .and_then(|campaign| match campaign {
+                    Some(c) if c.status == "running" => state
+                        .db
+                        .set_campaign_status(id, "paused")
+                        .map_err(|err| err.to_string()),
+                    Some(c) => Err(format!("状态 {} 不能暂停", c.status)),
+                    None => Err("任务不存在".to_string()),
+                }),
+            "abort" => state
+                .db
+                .campaign(id)
+                .map_err(|err| err.to_string())
+                .and_then(|campaign| match campaign {
+                    Some(c) if !matches!(c.status.as_str(), "done" | "aborted") => state
+                        .db
+                        .abort_queued_jobs(id)
+                        .map_err(|err| err.to_string())
+                        .and_then(|_| {
+                            state
+                                .db
+                                .set_campaign_status(id, "aborted")
+                                .map_err(|err| err.to_string())
+                        }),
+                    Some(_) => Err("任务已经结束".to_string()),
+                    None => Err("任务不存在".to_string()),
+                }),
+            _ => return Err(ApiError::bad("invalid_action", "不支持的批量操作")),
+        };
+        match outcome {
+            Ok(()) => {
+                succeeded += 1;
+                results.push(json!({ "id": id, "ok": true }));
+            }
+            Err(err) => {
+                failed += 1;
+                results.push(json!({ "id": id, "ok": false, "error": err }));
+            }
+        }
+    }
+    Ok(bulk_payload(succeeded, failed, results))
 }
 
 #[derive(Debug, Deserialize)]

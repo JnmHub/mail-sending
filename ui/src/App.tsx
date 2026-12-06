@@ -3,13 +3,19 @@ import {
   ChevronRight,
   CircleAlert,
   CircleCheck,
+  Copy,
+  Gauge,
   Inbox,
   Plus,
+  Power,
+  PowerOff,
   RefreshCw,
   Search,
   Send,
+  ShieldCheck,
   TriangleAlert,
   Users,
+  X,
 } from "lucide-react"
 import { toast } from "sonner"
 import { AppSidebar, type PageKey } from "@/components/app-sidebar"
@@ -36,7 +42,16 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
 import {
   Select,
   SelectContent,
@@ -120,6 +135,10 @@ export default function App() {
   const [verifying, setVerifying] = useState<Set<number>>(new Set())
   const [editTarget, setEditTarget] = useState<Sender | null>(null)
   const [sendTarget, setSendTarget] = useState<Sender | null>(null)
+  const [selectedSenders, setSelectedSenders] = useState<Set<number>>(new Set())
+  const [quotaOpen, setQuotaOpen] = useState(false)
+  const [bulkQuota, setBulkQuota] = useState("4")
+  const [bulkBusy, setBulkBusy] = useState(false)
 
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true)
@@ -166,6 +185,90 @@ export default function App() {
       return hit && matchesFilter(sender, filter)
     })
   }, [senders, query, filter])
+
+  const visibleIds = useMemo(() => visible.map((sender) => sender.id), [visible])
+  const allVisibleSelected =
+    visibleIds.length > 0 && visibleIds.every((id) => selectedSenders.has(id))
+  const someVisibleSelected = visibleIds.some((id) => selectedSenders.has(id))
+  const selectAllState: boolean | "indeterminate" = allVisibleSelected
+    ? true
+    : someVisibleSelected
+      ? "indeterminate"
+      : false
+
+  function toggleSender(id: number) {
+    setSelectedSenders((current) => {
+      const next = new Set(current)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  function toggleAllSenders(checked: boolean) {
+    setSelectedSenders((current) => {
+      const next = new Set(current)
+      if (checked) visibleIds.forEach((id) => next.add(id))
+      else visibleIds.forEach((id) => next.delete(id))
+      return next
+    })
+  }
+
+  async function runBulkSenders(
+    action: string,
+    dayQuota?: number,
+  ) {
+    if (selectedSenders.size === 0) return
+    setBulkBusy(true)
+    try {
+      const result = await api.bulkSenders(
+        [...selectedSenders],
+        action,
+        dayQuota,
+      )
+      toast.success(`批量操作完成：成功 ${result.succeeded}，失败 ${result.failed}`, {
+        description:
+          result.failed > 0
+            ? result.results
+                .filter((item) => !item.ok)
+                .slice(0, 3)
+                .map((item) => `#${item.id}: ${item.error}`)
+                .join("；")
+            : undefined,
+      })
+      setSelectedSenders(new Set())
+      await load(true)
+    } catch (err) {
+      toast.error("批量操作失败", {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setBulkBusy(false)
+    }
+  }
+
+  async function copySelectedEmails() {
+    const emails = senders
+      .filter((sender) => selectedSenders.has(sender.id))
+      .map((sender) => sender.email)
+    if (emails.length === 0) return
+    try {
+      await navigator.clipboard.writeText(emails.join("\n"))
+      toast.success(`已复制 ${emails.length} 个邮箱`)
+    } catch {
+      toast.error("复制失败")
+    }
+  }
+
+  async function saveBulkQuota() {
+    const quota = Number.parseInt(bulkQuota, 10)
+    if (!Number.isFinite(quota) || quota < 0 || quota > 50) {
+      toast.error("日配额必须是 0–50")
+      return
+    }
+    await runBulkSenders("quota", quota)
+    setQuotaOpen(false)
+  }
 
   async function handleVerify(sender: Sender) {
     setVerifying((prev) => new Set(prev).add(sender.id))
@@ -330,6 +433,71 @@ export default function App() {
               />
             </div>
 
+            {selectedSenders.size > 0 ? (
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 px-3 py-2">
+                <span className="text-sm">
+                  已选 <span className="font-semibold tabular-nums">{selectedSenders.size}</span> 个账号
+                </span>
+                <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={bulkBusy}
+                    onClick={() => void runBulkSenders("verify")}
+                  >
+                    <ShieldCheck />
+                    验证换票
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={bulkBusy}
+                    onClick={() => void runBulkSenders("enable")}
+                  >
+                    <Power />
+                    启用
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={bulkBusy}
+                    onClick={() => void runBulkSenders("disable")}
+                  >
+                    <PowerOff />
+                    停用
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={bulkBusy}
+                    onClick={() => {
+                      setBulkQuota("4")
+                      setQuotaOpen(true)
+                    }}
+                  >
+                    <Gauge />
+                    设配额
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void copySelectedEmails()}
+                  >
+                    <Copy />
+                    复制邮箱
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setSelectedSenders(new Set())}
+                  >
+                    <X />
+                    清除
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+
             <Card>
               <CardHeader>
                 <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
@@ -399,6 +567,10 @@ export default function App() {
                       onEdit={(sender) => setEditTarget(sender)}
                       onSend={(sender) => setSendTarget(sender)}
                       onScanBounces={(sender) => void handleScanBounces(sender)}
+                      selected={selectedSenders}
+                      onToggle={toggleSender}
+                      onToggleAll={toggleAllSenders}
+                      allSelected={selectAllState}
                     />
                     {visible.length === 0 ? (
                       <p className="py-6 text-center text-sm text-muted-foreground">
@@ -446,6 +618,36 @@ export default function App() {
           }}
           onSent={() => void load(true)}
         />
+
+        <Dialog open={quotaOpen} onOpenChange={setQuotaOpen}>
+          <DialogContent className="sm:max-w-sm">
+            <DialogHeader>
+              <DialogTitle>批量设置日配额</DialogTitle>
+              <DialogDescription>
+                将 {selectedSenders.size} 个账号的每日配额统一设为下面的值（0–50）。
+              </DialogDescription>
+            </DialogHeader>
+            <div className="grid gap-2">
+              <Label htmlFor="bulk-quota">每日配额</Label>
+              <Input
+                id="bulk-quota"
+                type="number"
+                min={0}
+                max={50}
+                value={bulkQuota}
+                onChange={(event) => setBulkQuota(event.target.value)}
+              />
+            </div>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setQuotaOpen(false)}>
+                取消
+              </Button>
+              <Button onClick={() => void saveBulkQuota()} disabled={bulkBusy}>
+                保存
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       </SidebarProvider>
       </div>
     </TooltipProvider>

@@ -15,6 +15,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Skeleton } from "@/components/ui/skeleton"
 import {
   Table,
@@ -85,6 +86,10 @@ interface SenderTableProps {
   onEdit: (sender: Sender) => void
   onSend: (sender: Sender) => void
   onScanBounces: (sender: Sender) => void
+  selected: Set<number>
+  onToggle: (id: number) => void
+  onToggleAll: (checked: boolean) => void
+  allSelected: boolean | "indeterminate"
 }
 
 export function SenderTable({
@@ -95,6 +100,10 @@ export function SenderTable({
   onEdit,
   onSend,
   onScanBounces,
+  selected,
+  onToggle,
+  onToggleAll,
+  allSelected,
 }: SenderTableProps) {
   if (loading && senders.length === 0) {
     return (
@@ -113,6 +122,13 @@ export function SenderTable({
       <Table>
         <TableHeader>
           <TableRow>
+            <TableHead className="w-10">
+              <Checkbox
+                checked={allSelected}
+                onCheckedChange={(checked) => onToggleAll(checked === true)}
+                aria-label="全选"
+              />
+            </TableHead>
             <TableHead className="min-w-56">账号</TableHead>
             <TableHead>状态</TableHead>
             <TableHead className="text-right">今日配额</TableHead>
@@ -129,6 +145,13 @@ export function SenderTable({
             const busy = verifying.has(sender.id)
             return (
               <TableRow key={sender.id}>
+                <TableCell>
+                  <Checkbox
+                    checked={selected.has(sender.id)}
+                    onCheckedChange={() => onToggle(sender.id)}
+                    aria-label={`选择 ${sender.email}`}
+                  />
+                </TableCell>
                 <TableCell>
                   <div className="flex flex-col gap-0.5">
                     <span className="font-medium">

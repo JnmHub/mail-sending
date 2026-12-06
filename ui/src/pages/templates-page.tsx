@@ -10,6 +10,7 @@ import {
   Plus,
   Save,
   Trash2,
+  X,
 } from "lucide-react"
 import { toast } from "sonner"
 import {
@@ -21,6 +22,7 @@ import {
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
   DialogContent,
@@ -69,6 +71,9 @@ export function TemplatesPage() {
   const [previewOpen, setPreviewOpen] = useState(false)
   const [previewLoading, setPreviewLoading] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<Template | null>(null)
+  const [selected, setSelected] = useState<Set<number>>(new Set())
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false)
+  const [bulkBusy, setBulkBusy] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -168,6 +173,59 @@ export function TemplatesPage() {
     }
   }
 
+  const allSelected =
+    templates.length > 0 && templates.every((template) => selected.has(template.id))
+  const someSelected = templates.some((template) => selected.has(template.id))
+  const selectAllState: boolean | "indeterminate" = allSelected
+    ? true
+    : someSelected
+      ? "indeterminate"
+      : false
+
+  function toggleOne(id: number) {
+    setSelected((current) => {
+      const next = new Set(current)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  function toggleAll(checked: boolean) {
+    setSelected((current) => {
+      const next = new Set(current)
+      if (checked) templates.forEach((template) => next.add(template.id))
+      else templates.forEach((template) => next.delete(template.id))
+      return next
+    })
+  }
+
+  async function runBulk(action: string) {
+    if (selected.size === 0) return
+    setBulkBusy(true)
+    try {
+      const result = await api.bulkTemplates([...selected], action)
+      toast.success(`批量操作完成：成功 ${result.succeeded}，失败 ${result.failed}`, {
+        description:
+          result.failed > 0
+            ? result.results
+                .filter((item) => !item.ok)
+                .slice(0, 3)
+                .map((item) => `#${item.id}: ${item.error}`)
+                .join("；")
+            : undefined,
+      })
+      setSelected(new Set())
+      await load()
+    } catch (err) {
+      toast.error("批量操作失败", {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setBulkBusy(false)
+    }
+  }
+
   return (
     <>
       <header className="flex h-14 shrink-0 items-center gap-2 border-b px-4">
@@ -200,6 +258,42 @@ export function TemplatesPage() {
           <code className="rounded bg-muted px-1">{"{{date}}"}</code>
         </div>
 
+        {selected.size > 0 ? (
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 px-3 py-2">
+            <span className="text-sm">
+              已选 <span className="font-semibold tabular-nums">{selected.size}</span> 个模板
+            </span>
+            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={bulkBusy}
+                onClick={() => void runBulk("duplicate")}
+              >
+                <Copy />
+                批量复制
+              </Button>
+              <Button
+                size="sm"
+                variant="destructive"
+                disabled={bulkBusy}
+                onClick={() => setBulkDeleteOpen(true)}
+              >
+                <Trash2 />
+                批量删除
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setSelected(new Set())}
+              >
+                <X />
+                清除
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
         {templates.length === 0 && !loading ? (
           <div className="flex flex-col items-center justify-center gap-3 rounded-lg border border-dashed py-16 text-center">
             <FileText className="size-8 text-muted-foreground" />
@@ -214,6 +308,13 @@ export function TemplatesPage() {
             <Table>
               <TableHeader>
                 <TableRow>
+                  <TableHead className="w-10">
+                    <Checkbox
+                      checked={selectAllState}
+                      onCheckedChange={(checked) => toggleAll(checked === true)}
+                      aria-label="全选"
+                    />
+                  </TableHead>
                   <TableHead className="min-w-56">名称</TableHead>
                   <TableHead>发件人显示名</TableHead>
                   <TableHead>格式</TableHead>
@@ -224,13 +325,20 @@ export function TemplatesPage() {
               <TableBody>
                 {loading && templates.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={5} className="py-10 text-center">
+                    <TableCell colSpan={6} className="py-10 text-center">
                       <LoaderCircle className="mx-auto size-5 animate-spin text-muted-foreground" />
                     </TableCell>
                   </TableRow>
                 ) : (
                   templates.map((template) => (
                     <TableRow key={template.id}>
+                      <TableCell>
+                        <Checkbox
+                          checked={selected.has(template.id)}
+                          onCheckedChange={() => toggleOne(template.id)}
+                          aria-label={`选择 ${template.name}`}
+                        />
+                      </TableCell>
                       <TableCell>
                         <div className="flex flex-col gap-0.5">
                           <span className="font-medium">{template.name}</span>
@@ -468,6 +576,32 @@ export function TemplatesPage() {
               取消
             </Button>
             <Button variant="destructive" onClick={handleDelete}>
+              删除
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={bulkDeleteOpen} onOpenChange={setBulkDeleteOpen}>
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>批量删除模板？</DialogTitle>
+            <DialogDescription>
+              将删除选中的 {selected.size} 个模板；被群发任务引用的会被拒绝并在结果里列出。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setBulkDeleteOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={bulkBusy}
+              onClick={async () => {
+                await runBulk("delete")
+                setBulkDeleteOpen(false)
+              }}
+            >
               删除
             </Button>
           </DialogFooter>

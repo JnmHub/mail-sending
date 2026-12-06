@@ -252,6 +252,13 @@ export interface CampaignInput {
   batch_interval: number
 }
 
+export interface BulkResult {
+  ok: boolean
+  succeeded: number
+  failed: number
+  results: { id: number; ok: boolean; error?: string; data?: unknown }[]
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${BASE}${path}`, {
     ...init,
@@ -289,6 +296,26 @@ export const api = {
     request<Sender>(`/senders/${id}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
+    }),
+  bulkSenders: (ids: number[], action: string, day_quota?: number) =>
+    request<BulkResult>("/senders/bulk", {
+      method: "POST",
+      body: JSON.stringify({ ids, action, day_quota }),
+    }),
+  bulkRecipients: (ids: number[], action: string, group_id?: number) =>
+    request<BulkResult>("/recipients/bulk", {
+      method: "POST",
+      body: JSON.stringify({ ids, action, group_id }),
+    }),
+  bulkTemplates: (ids: number[], action: string) =>
+    request<BulkResult>("/templates/bulk", {
+      method: "POST",
+      body: JSON.stringify({ ids, action }),
+    }),
+  bulkCampaigns: (ids: number[], action: string) =>
+    request<BulkResult>("/campaigns/bulk", {
+      method: "POST",
+      body: JSON.stringify({ ids, action }),
     }),
   testSend: (id: number, input: TestSendInput) =>
     request<TestSendResult>(`/senders/${id}/test-send`, {

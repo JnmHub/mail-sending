@@ -93,22 +93,26 @@
 | `GET` | `/api/mailer/health` | 版本、账号数、数据/凭据路径、端口 |
 | `GET` | `/api/mailer/senders` | 账号列表（token 只返回 bool） |
 | `POST` | `/api/mailer/senders/import` | `{path?, text?, replace?}`，默认不覆盖 token |
+| `POST` | `/api/mailer/senders/bulk` | 批量 `verify / enable / disable / quota` |
 | `PATCH` | `/api/mailer/senders/{id}` | `{display_name?, day_quota?, enabled?}` |
 | `POST` | `/api/mailer/senders/{id}/verify` | 真实换票探活，轮换 token 立即落盘 |
 | `POST` | `/api/mailer/senders/{id}/test-send` | **规范外调试端点**：单封真实发信，计入配额与状态 |
 | `POST` | `/api/mailer/senders/{id}/scan-bounces` | IMAP 扫 INBOX 退信，命中地址置 `bounced` |
 | `GET` | `/api/mailer/recipients` | `?group_id=&state=&q=&page=&page_size=`，含状态计数 |
 | `POST` | `/api/mailer/recipients/import` | `{text?, path?, tags?, group_id?}`；支持 .xlsx/.xls/.csv/.txt |
+| `POST` | `/api/mailer/recipients/bulk` | 批量 `delete / unsubscribe / add_group / remove_group` |
 | `GET/POST` | `/api/mailer/groups` | 分组列表 / 新建 |
 | `PATCH/DELETE` | `/api/mailer/groups/{id}` | 重命名 / 删除（被任务引用时拒绝） |
 | `POST` | `/api/mailer/groups/{id}/duplicate` | 复制分组（继承成员） |
 | `POST` | `/api/mailer/recipients/import-to-unsubscribe` | 加入退订黑名单 |
 | `DELETE` | `/api/mailer/recipients/{id}` | 已进入队列时拒绝 |
 | `GET/POST` | `/api/mailer/templates` | 列表 / 新建（变量白名单校验） |
+| `POST` | `/api/mailer/templates/bulk` | 批量 `duplicate / delete` |
 | `PATCH/DELETE` | `/api/mailer/templates/{id}` | 修改 / 删除（被任务引用时拒绝） |
 | `POST` | `/api/mailer/templates/{id}/duplicate` | 名称递增复制 |
 | `POST` | `/api/mailer/templates/{id}/preview` | 渲染首个或指定收件人的效果 |
 | `GET/POST` | `/api/mailer/campaigns` | 列表 / 创建草稿（返回容量预估） |
+| `POST` | `/api/mailer/campaigns/bulk` | 批量 `start/resume / pause / abort` |
 | `POST` | `/api/mailer/campaigns/estimate` | 容量与预计天数 |
 | `POST` | `/api/mailer/campaigns/{id}/start` | draft 生成队列；paused 继续 |
 | `POST` | `/api/mailer/campaigns/{id}/pause` | 暂停取新 job，不打断已发出的 |

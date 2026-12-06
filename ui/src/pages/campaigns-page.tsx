@@ -11,6 +11,7 @@ import {
   ShieldCheck,
   Square,
   TriangleAlert,
+  X,
 } from "lucide-react"
 import { toast } from "sonner"
 import {
@@ -108,6 +109,9 @@ export function CampaignsPage() {
   const [stats, setStats] = useState<CampaignStats | null>(null)
   const [jobs, setJobs] = useState<Job[]>([])
   const [checkingSent, setCheckingSent] = useState(false)
+  const [selected, setSelected] = useState<Set<number>>(new Set())
+  const [bulkBusy, setBulkBusy] = useState(false)
+  const [bulkAbortOpen, setBulkAbortOpen] = useState(false)
   const sourceRef = useRef<EventSource | null>(null)
 
   const load = useCallback(async () => {
@@ -305,6 +309,59 @@ export function CampaignsPage() {
     }
   }, [progressId])
 
+  const allSelected =
+    campaigns.length > 0 && campaigns.every((campaign) => selected.has(campaign.id))
+  const someSelected = campaigns.some((campaign) => selected.has(campaign.id))
+  const selectAllState: boolean | "indeterminate" = allSelected
+    ? true
+    : someSelected
+      ? "indeterminate"
+      : false
+
+  function toggleOne(id: number) {
+    setSelected((current) => {
+      const next = new Set(current)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  function toggleAll(checked: boolean) {
+    setSelected((current) => {
+      const next = new Set(current)
+      if (checked) campaigns.forEach((campaign) => next.add(campaign.id))
+      else campaigns.forEach((campaign) => next.delete(campaign.id))
+      return next
+    })
+  }
+
+  async function runBulk(action: string) {
+    if (selected.size === 0) return
+    setBulkBusy(true)
+    try {
+      const result = await api.bulkCampaigns([...selected], action)
+      toast.success(`批量操作完成：成功 ${result.succeeded}，失败 ${result.failed}`, {
+        description:
+          result.failed > 0
+            ? result.results
+                .filter((item) => !item.ok)
+                .slice(0, 3)
+                .map((item) => `#${item.id}: ${item.error}`)
+                .join("；")
+            : undefined,
+      })
+      setSelected(new Set())
+      await load()
+    } catch (err) {
+      toast.error("批量操作失败", {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setBulkBusy(false)
+    }
+  }
+
   const selectedCount = form.selected.length
 
   return (
@@ -331,9 +388,54 @@ export function CampaignsPage() {
         ) : null}
 
         <p className="text-xs text-muted-foreground">
-          队列使用全部「待发 / 失败且 30 天内未发送」的收件人；开始后由单 worker
-          按账号配额轮转发送。
+          队列使用任务所选分组里「待发 / 失败且 30 天内未发送」的收件人；开始后由单
+          worker 按账号配额轮转发送。
         </p>
+
+        {selected.size > 0 ? (
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 px-3 py-2">
+            <span className="text-sm">
+              已选 <span className="font-semibold tabular-nums">{selected.size}</span> 个任务
+            </span>
+            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={bulkBusy}
+                onClick={() => void runBulk("start")}
+              >
+                <CirclePlay />
+                开始/继续
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={bulkBusy}
+                onClick={() => void runBulk("pause")}
+              >
+                <Pause />
+                暂停
+              </Button>
+              <Button
+                size="sm"
+                variant="destructive"
+                disabled={bulkBusy}
+                onClick={() => setBulkAbortOpen(true)}
+              >
+                <Square />
+                终止
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setSelected(new Set())}
+              >
+                <X />
+                清除
+              </Button>
+            </div>
+          </div>
+        ) : null}
 
         {campaigns.length === 0 && !loading ? (
           <div className="flex flex-col items-center justify-center gap-3 rounded-lg border border-dashed py-16 text-center">
@@ -349,6 +451,13 @@ export function CampaignsPage() {
             <Table>
               <TableHeader>
                 <TableRow>
+                  <TableHead className="w-10">
+                    <Checkbox
+                      checked={selectAllState}
+                      onCheckedChange={(checked) => toggleAll(checked === true)}
+                      aria-label="全选"
+                    />
+                  </TableHead>
                   <TableHead className="min-w-48">任务</TableHead>
                   <TableHead>状态</TableHead>
                   <TableHead className="text-right">进度</TableHead>
@@ -360,7 +469,7 @@ export function CampaignsPage() {
               <TableBody>
                 {loading && campaigns.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={6} className="py-10 text-center">
+                    <TableCell colSpan={7} className="py-10 text-center">
                       <LoaderCircle className="mx-auto size-5 animate-spin text-muted-foreground" />
                     </TableCell>
                   </TableRow>
@@ -373,6 +482,13 @@ export function CampaignsPage() {
                     const done = campaign.sent + campaign.failed
                     return (
                       <TableRow key={campaign.id}>
+                        <TableCell>
+                          <Checkbox
+                            checked={selected.has(campaign.id)}
+                            onCheckedChange={() => toggleOne(campaign.id)}
+                            aria-label={`选择 ${campaign.name}`}
+                          />
+                        </TableCell>
                         <TableCell>
                           <div className="flex flex-col gap-0.5">
                             <span className="font-medium">{campaign.name}</span>
@@ -788,6 +904,32 @@ export function CampaignsPage() {
               </TableBody>
             </Table>
           </div>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={bulkAbortOpen} onOpenChange={setBulkAbortOpen}>
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>批量终止任务？</DialogTitle>
+            <DialogDescription>
+              将终止选中的 {selected.size} 个未结束任务，剩余排队 job 标记为 aborted，不可恢复。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setBulkAbortOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={bulkBusy}
+              onClick={async () => {
+                await runBulk("abort")
+                setBulkAbortOpen(false)
+              }}
+            >
+              终止
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </>
