@@ -46,7 +46,7 @@ export function AppSidebar({
       collapsible="icon"
       className="top-10 h-[calc(100svh-2.5rem)]"
     >
-      <SidebarHeader>
+      <SidebarHeader className="h-14 justify-center px-2 py-1">
         <SidebarMenu>
           <SidebarMenuItem>
             <SidebarMenuButton size="lg" className="pointer-events-none">
