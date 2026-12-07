@@ -5,7 +5,10 @@
 //! 显示名必填、显式 Date/Message-ID、单收件人、HTML 必须带 text 降级。
 
 use lettre::{
-    message::{header::ContentType, Mailbox, MultiPart, SinglePart},
+    message::{
+        header::{ContentDisposition, ContentType},
+        Mailbox, MultiPart, SinglePart,
+    },
     transport::smtp::{
         authentication::{Credentials, Mechanism},
         Error as SmtpError,
@@ -27,6 +30,13 @@ pub struct Outgoing {
     /// 纯文本正文；HTML 模式下作为降级正文。
     pub text: String,
     pub html: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OutgoingAttachment {
+    pub filename: String,
+    pub mime: String,
+    pub data: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,7 +102,10 @@ pub fn content_warnings(subject: &str, body: &str) -> Vec<String> {
 }
 
 /// 构造 RFC 5322 邮件。`Message-ID` 固定用 `@hotmail.com` 域名（规范 §6.1）。
-fn build_message(outgoing: &Outgoing) -> Result<(Message, String), String> {
+fn build_message(
+    outgoing: &Outgoing,
+    attachments: &[OutgoingAttachment],
+) -> Result<(Message, String), String> {
     let from_name = outgoing.from_name.trim();
     if from_name.is_empty() {
         return Err("缺少发件人显示名：裸地址实测容易进垃圾箱".to_string());
@@ -121,27 +134,63 @@ fn build_message(outgoing: &Outgoing) -> Result<(Message, String), String> {
         .date_now()
         .message_id(Some(message_id.clone()));
 
-    let message = match &outgoing.html {
-        Some(html) if !html.trim().is_empty() => builder
-            .multipart(MultiPart::alternative_plain_html(
+    let html_body = outgoing
+        .html
+        .as_deref()
+        .filter(|html| !html.trim().is_empty());
+    let message = if attachments.is_empty() {
+        match html_body {
+            Some(html) => builder
+                .multipart(MultiPart::alternative_plain_html(
+                    outgoing.text.clone(),
+                    html.to_string(),
+                ))
+                .map_err(|err| format!("构造 HTML 邮件失败：{err}"))?,
+            None => builder
+                .singlepart(
+                    SinglePart::builder()
+                        .header(ContentType::TEXT_PLAIN)
+                        .body(outgoing.text.clone()),
+                )
+                .map_err(|err| format!("构造纯文本邮件失败：{err}"))?,
+        }
+    } else {
+        let mut mixed = MultiPart::mixed().build();
+        mixed = match html_body {
+            Some(html) => mixed.multipart(MultiPart::alternative_plain_html(
                 outgoing.text.clone(),
-                html.clone(),
-            ))
-            .map_err(|err| format!("构造 HTML 邮件失败：{err}"))?,
-        _ => builder
-            .singlepart(
+                html.to_string(),
+            )),
+            None => mixed.singlepart(
                 SinglePart::builder()
                     .header(ContentType::TEXT_PLAIN)
                     .body(outgoing.text.clone()),
-            )
-            .map_err(|err| format!("构造纯文本邮件失败：{err}"))?,
+            ),
+        };
+        for attachment in attachments {
+            let content_type = ContentType::parse(&attachment.mime)
+                .unwrap_or_else(|_| ContentType::parse("application/octet-stream").unwrap());
+            mixed = mixed.singlepart(
+                SinglePart::builder()
+                    .header(content_type)
+                    .header(ContentDisposition::attachment(&attachment.filename))
+                    .body(attachment.data.clone()),
+            );
+        }
+        builder
+            .multipart(mixed)
+            .map_err(|err| format!("构造附件邮件失败：{err}"))?
     };
 
     Ok((message, message_id))
 }
 
-pub fn send(outgoing: &Outgoing, access_token: &str) -> SendOutcome {
-    let (message, message_id) = match build_message(outgoing) {
+pub fn send(
+    outgoing: &Outgoing,
+    attachments: &[OutgoingAttachment],
+    access_token: &str,
+) -> SendOutcome {
+    let (message, message_id) = match build_message(outgoing, attachments) {
         Ok(value) => value,
         Err(detail) => return SendOutcome::Failed(SendFailure::Invalid(detail)),
     };
@@ -214,7 +263,7 @@ mod tests {
 
     #[test]
     fn plain_message_has_required_headers() {
-        let (message, message_id) = build_message(&outgoing()).unwrap();
+        let (message, message_id) = build_message(&outgoing(), &[]).unwrap();
         let raw = String::from_utf8(message.formatted()).unwrap();
         assert!(raw.contains("From: "));
         assert!(raw.contains("To: to@example.com"));
@@ -232,7 +281,7 @@ mod tests {
     fn html_message_includes_text_fallback() {
         let mut msg = outgoing();
         msg.html = Some("<p>你好，<b>世界</b></p>".into());
-        let (message, _) = build_message(&msg).unwrap();
+        let (message, _) = build_message(&msg, &[]).unwrap();
         let raw = String::from_utf8(message.formatted()).unwrap();
         assert!(raw.contains("multipart/alternative"));
         assert!(raw.contains("text/plain"));
@@ -242,18 +291,36 @@ mod tests {
     }
 
     #[test]
+    fn attachment_message_uses_mixed_multipart() {
+        let mut msg = outgoing();
+        msg.html = Some("<p>见附件</p>".into());
+        let attachments = vec![OutgoingAttachment {
+            filename: "poster.png".into(),
+            mime: "image/png".into(),
+            data: vec![0x89, 0x50, 0x4e, 0x47],
+        }];
+        let (message, _) = build_message(&msg, &attachments).unwrap();
+        let raw = String::from_utf8(message.formatted()).unwrap();
+        assert!(raw.contains("multipart/mixed"));
+        assert!(raw.contains("multipart/alternative"));
+        assert!(raw.contains("Content-Disposition: attachment"));
+        assert!(raw.contains("poster.png"));
+        assert!(raw.contains("Content-Type: image/png"));
+    }
+
+    #[test]
     fn rejects_missing_display_name_and_aliases() {
         let mut msg = outgoing();
         msg.from_name = "   ".into();
-        assert!(build_message(&msg).is_err());
+        assert!(build_message(&msg, &[]).is_err());
 
         let mut msg = outgoing();
         msg.from_email = "sender+1@hotmail.com".into();
-        assert!(build_message(&msg).is_err());
+        assert!(build_message(&msg, &[]).is_err());
 
         let mut msg = outgoing();
         msg.to = "a@example.com,b@example.com".into();
-        assert!(build_message(&msg).is_err());
+        assert!(build_message(&msg, &[]).is_err());
     }
 
     #[test]

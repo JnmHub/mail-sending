@@ -162,6 +162,20 @@ export interface TemplatePreview {
   recipient: { email: string; name: string }
 }
 
+export interface CampaignAttachment {
+  id: number
+  filename: string
+  mime: string
+  size: number
+}
+
+export interface UploadedAttachment {
+  path: string
+  filename: string
+  mime: string
+  size: number
+}
+
 export interface Campaign {
   id: number
   name: string
@@ -169,6 +183,7 @@ export interface Campaign {
   sender_ids: number[]
   group_id: number
   coupon_enabled: boolean
+  attachments: CampaignAttachment[]
   per_sender_cap: number
   gap_seconds: number
   batch_size: number
@@ -269,6 +284,7 @@ export interface CampaignInput {
   sender_ids: number[]
   group_id: number
   coupon_enabled?: boolean
+  attachments?: string[]
   per_sender_cap: number
   gap_seconds: number
   batch_size: number
@@ -562,6 +578,11 @@ export const api = {
       "/settings/scheduler",
       { method: "PUT", body: JSON.stringify({ concurrency }) },
     ),
+  uploadAttachment: (filename: string, data: string) =>
+    request<UploadedAttachment>("/attachments/upload", {
+      method: "POST",
+      body: JSON.stringify({ filename, data }),
+    }),
   checkCampaignSent: (id: number) =>
     request<CheckSentResult>(`/campaigns/${id}/check-sent`, { method: "POST" }),
   scanBounces: (id: number) =>

@@ -309,6 +309,29 @@ ALTER TABLE jobs ADD COLUMN external_user_id       INTEGER NOT NULL DEFAULT 0;
 - **失败策略**：创建失败时该 job 回到队列，最多 3 次；仍失败则 job `failed`，**不会发送不带券的邮件**。
 - **手动编辑**：`queued` 状态的 job 可单独改 `subject/body`；发信时仍会替换 `{{coupon_code}}`。
 
+### 14.9 群发附件 `campaign_attachments`
+
+```sql
+CREATE TABLE campaign_attachments (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+  path        TEXT    NOT NULL,          -- 数据目录 attachments/<uuid>/<filename>
+  filename    TEXT    NOT NULL,
+  mime        TEXT    NOT NULL DEFAULT 'application/octet-stream',
+  size        INTEGER NOT NULL DEFAULT 0,
+  created_at  REAL    NOT NULL
+);
+```
+
+- **先上传后建任务**：前端把文件 base64 上传到本地 API，文件落到
+  `%APPDATA%\mail-sending\attachments\<uuid>\<原文件名>`；创建任务时只传返回的路径。
+- **安全限制**：只能引用上传目录内的文件；禁止 `.exe/.bat/.js/.ps1/.msi/.dll` 等可执行/脚本类型。
+- **大小限制**：单文件 ≤10 MB、总计 ≤15 MB、最多 5 个附件。
+- **发送**：scheduler 读取任务附件字节，SMTP 构造 `multipart/mixed`：
+  HTML 时内层 `multipart/alternative`，附件用 `Content-Disposition: attachment`。
+- **不可变**：附件在任务创建时固定；发送中修改文件内容会影响后续邮件，建议任务开始后不要动文件。
+- **失败**：附件文件丢失/读取失败时该 job 直接 `failed`，不会发送缺附件的邮件。
+
 
 ---
 
@@ -338,6 +361,8 @@ ALTER TABLE jobs ADD COLUMN external_user_id       INTEGER NOT NULL DEFAULT 0;
 | R18 | **同一 job 只能被一个 worker 领取；领取必须原子化** | 同一收件人收到多封 |
 | R19 | **同一发件账号同一时刻最多一个在途请求（进程内租约）** | 并发绕过间隔/配额 |
 | R20 | **并发不改变 R1–R17；提高并发只允许不同账号同时发** | 用并发突破限流 |
+| R21 | **附件只能来自上传目录，且受类型/大小限制** | 任意文件读取或超限退信 |
+| R22 | **附件读取失败时不得发送缺附件的邮件** | 客户收到不完整附件 |
 
 ### 15.1 配额的两个层级
 
@@ -842,6 +867,16 @@ Content-Type: application/json
 
 并发只提高同时使用不同发件账号的数量；单账号日配额、任务配额、最小间隔和 554 冷却仍然生效。
 
+### 18.9 附件
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `POST` | `/attachments/upload` | `{filename, data(base64)}`，保存到数据目录并返回 `{path, filename, mime, size}` |
+| `POST` | `/campaigns` | 可选 `attachments: [上传返回的 path]`；最多 5 个、单文件 10 MB、总计 15 MB |
+
+- 禁止可执行/脚本扩展名；只允许引用 `attachments/` 下的文件。
+- 附件随每封邮件发送；正文图片仍建议使用 HTTPS 外链，附件更容易触发垃圾邮件过滤。
+
 ---
 
 ## 19. 界面结构
@@ -908,6 +943,7 @@ Content-Type: application/json
   单个账号最多发：[4] 封
   同账号间隔：[3] 秒
   批量大小：[5]（0=关闭）  批次间隔：[45] 秒
+  附件：[添加附件] 最多 5 个，单文件 10 MB，总计 15 MB
 
 步骤 3/4 · 选模板
   [TokenAV 福利更新]  From: TokenAV 团队

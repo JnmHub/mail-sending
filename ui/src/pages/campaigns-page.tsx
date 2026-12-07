@@ -6,6 +6,7 @@ import {
   CirclePlay,
   LoaderCircle,
   MoreHorizontal,
+  Paperclip,
   Pause,
   Pencil,
   Plus,
@@ -26,6 +27,7 @@ import {
   type JobDetail,
   type Sender,
   type Template,
+  type UploadedAttachment,
 } from "@/lib/api"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -106,6 +108,8 @@ export function CampaignsPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
+  const [uploadingAttachments, setUploadingAttachments] = useState(false)
+  const attachmentInputRef = useRef<HTMLInputElement | null>(null)
   const [form, setForm] = useState({
     name: "",
     template_id: 0,
@@ -115,6 +119,7 @@ export function CampaignsPage() {
     batch_size: 5,
     batch_interval: 45,
     coupon_enabled: true,
+    attachments: [] as UploadedAttachment[],
     selected: [] as number[],
   })
   const [estimate, setEstimate] = useState<Estimate | null>(null)
@@ -201,6 +206,7 @@ export function CampaignsPage() {
       batch_size: 5,
       batch_interval: 45,
       coupon_enabled: true,
+      attachments: [],
       selected: usableSenders.map((sender) => sender.id),
     })
     setEstimate(null)
@@ -239,6 +245,7 @@ export function CampaignsPage() {
         gap_seconds: form.gap_seconds,
         batch_size: form.batch_size,
         batch_interval: form.batch_interval,
+        attachments: form.attachments.map((item) => item.path),
       })
       setEstimate(result.estimate)
       toast.success("任务已创建", {
@@ -463,6 +470,67 @@ export function CampaignsPage() {
     }
   }
 
+  function formatBytes(bytes: number) {
+    if (bytes < 1024) return `${bytes} B`
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+  }
+
+  function fileToBase64(file: File): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => {
+        const result = String(reader.result ?? "")
+        resolve(result.split(",")[1] ?? "")
+      }
+      reader.onerror = () => reject(new Error("读取文件失败"))
+      reader.readAsDataURL(file)
+    })
+  }
+
+  async function handleAttachmentFiles(files: FileList | null) {
+    if (!files || files.length === 0) return
+    const slots = 5 - form.attachments.length
+    if (slots <= 0) {
+      toast.error("最多添加 5 个附件")
+      return
+    }
+    const existing = form.attachments.reduce((sum, item) => sum + item.size, 0)
+    let total = existing
+    const uploaded: UploadedAttachment[] = []
+    setUploadingAttachments(true)
+    try {
+      for (const file of Array.from(files).slice(0, slots)) {
+        if (file.size > 10 * 1024 * 1024) {
+          toast.error(`「${file.name}」超过 10 MB，已跳过`)
+          continue
+        }
+        if (total + file.size > 15 * 1024 * 1024) {
+          toast.error("附件总大小不能超过 15 MB，已跳过剩余文件")
+          break
+        }
+        const data = await fileToBase64(file)
+        const result = await api.uploadAttachment(file.name, data)
+        uploaded.push(result)
+        total += file.size
+      }
+      if (uploaded.length > 0) {
+        setForm((current) => ({
+          ...current,
+          attachments: [...current.attachments, ...uploaded],
+        }))
+        toast.success(`已添加 ${uploaded.length} 个附件`)
+      }
+    } catch (err) {
+      toast.error("上传附件失败", {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setUploadingAttachments(false)
+      if (attachmentInputRef.current) attachmentInputRef.current.value = ""
+    }
+  }
+
   const selectedCount = form.selected.length
 
   return (
@@ -615,7 +683,7 @@ export function CampaignsPage() {
                           <div className="flex flex-col gap-0.5">
                             <span className="font-medium">{campaign.name}</span>
                             <span className="text-xs text-muted-foreground">
-                              分组 {groups.find((group) => group.id === campaign.group_id)?.name ?? "全部"} · 模板 #{campaign.template_id} · {campaign.sender_ids.length} 个账号 · 单账号 {campaign.per_sender_cap} 封{campaign.coupon_enabled ? " · 发券" : ""}
+                              分组 {groups.find((group) => group.id === campaign.group_id)?.name ?? "全部"} · 模板 #{campaign.template_id} · {campaign.sender_ids.length} 个账号 · 单账号 {campaign.per_sender_cap} 封{campaign.coupon_enabled ? " · 发券" : ""}{campaign.attachments.length > 0 ? ` · 附件 ${campaign.attachments.length}` : ""}
                             </span>
                           </div>
                         </TableCell>
@@ -795,6 +863,67 @@ export function CampaignsPage() {
                 </span>
               </span>
             </label>
+
+            <div className="grid gap-2">
+              <div className="flex items-center justify-between">
+                <Label>附件（{form.attachments.length}/5）</Label>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={uploadingAttachments || form.attachments.length >= 5}
+                  onClick={() => attachmentInputRef.current?.click()}
+                >
+                  {uploadingAttachments ? (
+                    <LoaderCircle className="animate-spin" />
+                  ) : (
+                    <Paperclip />
+                  )}
+                  添加附件
+                </Button>
+              </div>
+              <input
+                ref={attachmentInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(event) => void handleAttachmentFiles(event.target.files)}
+              />
+              {form.attachments.length > 0 ? (
+                <div className="grid gap-1 rounded-lg border p-2">
+                  {form.attachments.map((attachment) => (
+                    <div
+                      key={attachment.path}
+                      className="flex items-center gap-2 rounded-md px-2 py-1 text-sm"
+                    >
+                      <Paperclip className="size-3.5 text-muted-foreground" />
+                      <span className="flex-1 truncate">{attachment.filename}</span>
+                      <span className="text-xs text-muted-foreground tabular-nums">
+                        {formatBytes(attachment.size)}
+                      </span>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={`移除 ${attachment.filename}`}
+                        onClick={() =>
+                          setForm((current) => ({
+                            ...current,
+                            attachments: current.attachments.filter(
+                              (item) => item.path !== attachment.path,
+                            ),
+                          }))
+                        }
+                      >
+                        <X />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  单文件 ≤10 MB，总计 ≤15 MB。带附件更容易进垃圾箱，营销图片建议用正文外链。
+                </p>
+              )}
+            </div>
 
             <div className="grid gap-2">
               <div className="flex items-center justify-between">

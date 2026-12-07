@@ -36,7 +36,7 @@
 | 外部客户 | `sub2api.rs` | ✅ | 管理员 API Key、分页拉取、活跃评分、时间筛选 |
 | 优惠券 | `coupons.rs` | ✅ | 规则匹配、自动文案、发信前创建兑换码 |
 | 换票 + 缓存 | `oauth.rs` + `tokens.rs` | ✅ | `consumers` 端点、5 分钟提前量缓存 |
-| SMTP 投递 | `smtp.rs` | ✅ | lettre + STARTTLS + 显式 XOAUTH2 + 单收件人 |
+| SMTP 投递 | `smtp.rs` | ✅ | lettre + STARTTLS + 显式 XOAUTH2 + 单收件人 + 附件 MIME |
 | 收件人 | `recipients.rs` + `excel.rs` | ✅ | 文本/CSV/Excel 导入、分组、全局去重、退订 |
 | 模板 | `templates.rs` | ✅ | 变量白名单、渲染、HTML→纯文本降级 |
 | 队列生成 | `campaigns.rs` | ✅ | 容量预估、按收件人摊平成单地址 job |
@@ -133,6 +133,7 @@
 | `PATCH/DELETE` | `/api/mailer/coupons/rules/{id}` | 修改 / 删除规则 |
 | `GET` | `/api/mailer/campaigns/{id}/jobs/{job_id}` | 单封邮件详情（含 body 与券信息） |
 | `PATCH` | `/api/mailer/campaigns/{id}/jobs/{job_id}` | 修改排队中邮件的主题/正文 |
+| `POST` | `/api/mailer/attachments/upload` | 上传附件到数据目录（base64，≤10 MB） |
 | `GET/PUT` | `/api/mailer/settings/scheduler` | 读取/设置发送并发（1–20） |
 
 `test-send` 请求体：`{to, subject, text, html?, display_name?}`。`text` 始终必填；`html` 存在时
@@ -227,6 +228,20 @@
   等待 `batch_interval`。新建任务 UI 可直接调整批量大小/间隔，0 表示关闭批次暂停。
 - **实测**：`GET/PUT /settings/scheduler` 返回 4 → 8，日志出现「发送并发调整为 8」；
   单测覆盖 job 只被领取一次、同一 sender 租约互斥；`cargo test` 43 passed。
+
+### 2.12 群发附件（v0.7）
+
+- **上传**：`POST /attachments/upload` 接收 `{filename, data(base64)}`，保存到
+  `<数据目录>/attachments/<uuid>/<原文件名>`；返回路径、MIME、大小。
+- **限制**：单文件 10 MB、总计 15 MB、最多 5 个；禁止 exe/bat/js/ps1/msi/dll 等扩展名。
+- **任务绑定**：创建任务时传上传返回的路径，后端校验路径必须在上传目录内，写入
+  `campaign_attachments`；任务列表/详情返回文件名、MIME、大小（不暴露本地路径）。
+- **发送**：scheduler 读取附件字节放入 `OutgoingAttachment`；`smtp.rs` 在有附件时构造
+  `multipart/mixed`，HTML 正文为内层 `multipart/alternative`，附件带
+  `Content-Disposition: attachment; filename=...`。
+- **失败**：附件缺失/读取失败 → 该 job `failed`，不会发送缺附件邮件。
+- **实测**：上传 108 B PNG → 创建任务返回 1 个附件；`.exe` 上传被 400 拒绝；
+  上传目录外路径创建任务被 400 拒绝；`cargo test` 44 passed（含附件 MIME 单测）。
 
 ## 3. 关键流程
 

@@ -10,6 +10,7 @@
 > SMTP XOAUTH2 真实投递、配额/冷却/跨日重置、SSE 进度、自动 IMAP Sent 核对、
 > 中英文退信扫描、四类列表多选批量操作、sub2api 客户同步/活跃评分/时间筛选/导入分组、
 > 优惠券规则与发信前自动创建兑换码、逐客户个性化正文与手动编辑、
+> 任务附件（本地文件，MIME multipart/mixed）、发送并发可调、
 > 无边框自定义标题栏、托盘常驻与 NSIS 安装包、shadcn/ui 全界面。
 > 未完成：断点续跑人工确认、代码签名/自动更新。
 
@@ -78,7 +79,7 @@ src-tauri/          Rust 后端 + Tauri 宿主
   src/templates.rs  变量校验、渲染、HTML 降级
   src/recipients.rs 收件人文本解析与去重
   src/excel.rs      Excel 邮箱列识别与导入
-  src/smtp.rs       SMTP STARTTLS + XOAUTH2 + MIME 构造
+  src/smtp.rs       SMTP STARTTLS + XOAUTH2 + MIME 构造（正文/附件）
   src/imap_check.rs IMAP Sent 核对 + 中英文退信扫描
   src/verifier.rs   自动 IMAP 核对循环
   src/tokens.rs     access_token 缓存（按 scope 分开，提前 5 分钟刷新）
@@ -129,6 +130,7 @@ run/                本地凭据（gitignore，勿提交）
 - [x] 优惠券规则（评分/余额/时间条件）与发信前创建 sub2api 兑换码
 - [x] 个性化正文变量、自动文案与逐客户手动编辑
 - [x] 发送并发可调（1–20），账号租约避免同一账号并发，job 原子领取
+- [x] 任务附件：上传本地文件，单文件 10MB、总计 15MB，SMTP multipart/mixed
 - [ ] 断点续跑人工确认
 - [ ] 代码签名 / 自动更新
 - [ ] 按 [验收清单](docs/acceptance.md) 完整验收

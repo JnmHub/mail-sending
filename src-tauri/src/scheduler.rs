@@ -154,6 +154,24 @@ async fn tick(state: &AppState, campaign: &CampaignDto) -> anyhow::Result<Durati
         return Ok(Duration::from_secs(5));
     }
 
+    let attachments = match load_attachments(state, campaign.id) {
+        Ok(items) => items,
+        Err(detail) => {
+            state.db.job_failed(job.id, &detail)?;
+            state.db.record_recipient_failed(job.recipient_id, &detail)?;
+            state.db.increment_campaign_failed(campaign.id)?;
+            let _ = state.db.insert_event(
+                Some(job.id),
+                Some(sender.id),
+                "error",
+                "attachment_failed",
+                &detail,
+            );
+            tracing::error!("job {} 附件读取失败，已停止发送: {detail}", job.id);
+            return Ok(Duration::from_secs(2));
+        }
+    };
+
     state.db.set_job_sending(job.id, sender.id)?;
 
     let token = match state
@@ -195,7 +213,7 @@ async fn tick(state: &AppState, campaign: &CampaignDto) -> anyhow::Result<Durati
         }
     };
 
-    let outcome = deliver(&job, &sender, &token).await;
+    let outcome = deliver(&job, &sender, &token, &attachments).await;
 
     match outcome {
         SendOutcome::Sent { message_id, .. } => {
@@ -210,7 +228,7 @@ async fn tick(state: &AppState, campaign: &CampaignDto) -> anyhow::Result<Durati
                 .get(&state.http, &state.db, sender.id, oauth::SCOPE_SMTP)
                 .await
             {
-                Ok(token) => match deliver(&job, &sender, &token).await {
+                Ok(token) => match deliver(&job, &sender, &token, &attachments).await {
                     SendOutcome::Sent { message_id, .. } => {
                         mark_sent(state, campaign, &job, &sender, &message_id)?;
                         Ok(post_send_wait(state, campaign))
@@ -438,7 +456,33 @@ async fn ensure_coupon(state: &AppState, job: &mut JobDto) -> Result<(), String>
     Ok(())
 }
 
-async fn deliver(job: &JobDto, sender: &SenderDto, token: &str) -> SendOutcome {
+fn load_attachments(
+    state: &AppState,
+    campaign_id: i64,
+) -> Result<Vec<smtp::OutgoingAttachment>, String> {
+    let records = state
+        .db
+        .campaign_attachments(campaign_id)
+        .map_err(|err| err.to_string())?;
+    let mut attachments = Vec::with_capacity(records.len());
+    for record in records {
+        let data = std::fs::read(&record.path)
+            .map_err(|err| format!("读取附件「{}」失败：{err}", record.filename))?;
+        attachments.push(smtp::OutgoingAttachment {
+            filename: record.filename,
+            mime: record.mime,
+            data,
+        });
+    }
+    Ok(attachments)
+}
+
+async fn deliver(
+    job: &JobDto,
+    sender: &SenderDto,
+    token: &str,
+    attachments: &[smtp::OutgoingAttachment],
+) -> SendOutcome {
     let (text, html) = if job.format == "html" {
         (templates::html_to_text(&job.body), Some(job.body.clone()))
     } else {
@@ -453,7 +497,8 @@ async fn deliver(job: &JobDto, sender: &SenderDto, token: &str) -> SendOutcome {
         html,
     };
     let token = token.to_string();
-    match tokio::task::spawn_blocking(move || smtp::send(&outgoing, &token)).await {
+    let attachments = attachments.to_vec();
+    match tokio::task::spawn_blocking(move || smtp::send(&outgoing, &attachments, &token)).await {
         Ok(outcome) => outcome,
         Err(err) => SendOutcome::Failed(SendFailure::Retryable(format!(
             "发送线程异常: {err}"

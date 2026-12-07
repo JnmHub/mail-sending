@@ -1,8 +1,8 @@
 use crate::{
     campaigns, config, coupons, credentials,
     db::{
-        self, CampaignDto, CampaignStats, Db, GroupDto, JobDetailDto, JobDto, SenderDto,
-        TemplateDto,
+        self, CampaignDto, CampaignStats, Db, GroupDto, JobDetailDto, JobDto,
+        NewCampaignAttachment, SenderDto, TemplateDto,
     },
     excel, imap_check, oauth, recipients, scheduler,
     smtp::{self, SendFailure, SendOutcome},
@@ -11,6 +11,7 @@ use crate::{
     tokens::{TokenCache, TokenError},
     verifier,
 };
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderValue, Method, StatusCode},
@@ -152,6 +153,7 @@ pub fn router(state: AppState) -> Router {
             "/api/mailer/settings/scheduler",
             get(get_scheduler_settings).put(save_scheduler_settings),
         )
+        .route("/api/mailer/attachments/upload", post(upload_attachment))
         .route(
             "/api/mailer/campaigns/{id}/check-sent",
             post(check_campaign_sent),
@@ -510,7 +512,7 @@ async fn test_send(
             html: html.clone(),
         };
         let token_for_send = token.clone();
-        let outcome = tokio::task::spawn_blocking(move || smtp::send(&outgoing, &token_for_send))
+        let outcome = tokio::task::spawn_blocking(move || smtp::send(&outgoing, &[], &token_for_send))
             .await
             .map_err(|err| {
                 ApiError::new(
@@ -1069,6 +1071,8 @@ struct CampaignBody {
     batch_size: Option<i64>,
     batch_interval: Option<f64>,
     coupon_enabled: Option<bool>,
+    #[serde(default)]
+    attachments: Vec<String>,
 }
 
 fn validate_campaign_input(
@@ -1132,6 +1136,7 @@ async fn create_campaign(
 ) -> Result<Json<Value>, ApiError> {
     let (per_sender_cap, gap_seconds, batch_size, batch_interval) =
         validate_campaign_input(&state, &body)?;
+    let attachments = prepare_campaign_attachments(&state, &body.attachments)?;
     let id = state
         .db
         .create_campaign(
@@ -1145,6 +1150,10 @@ async fn create_campaign(
             body.group_id,
             body.coupon_enabled.unwrap_or(true),
         )
+        .map_err(ApiError::db)?;
+    state
+        .db
+        .replace_campaign_attachments(id, &attachments)
         .map_err(ApiError::db)?;
     let campaign = state
         .db
@@ -2119,6 +2128,198 @@ async fn save_scheduler_settings(
         "concurrency": body.concurrency,
         "max": MAX_SCHEDULER_CONCURRENCY,
     })))
+}
+
+const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_ATTACHMENT_TOTAL_BYTES: u64 = 15 * 1024 * 1024;
+const MAX_ATTACHMENTS: usize = 5;
+
+const BLOCKED_ATTACHMENT_EXTENSIONS: [&str; 17] = [
+    "exe", "bat", "cmd", "com", "scr", "pif", "msi", "js", "jse", "vbs", "vbe", "ps1",
+    "jar", "dll", "lnk", "hta", "reg",
+];
+
+fn attachment_mime(filename: &str) -> &'static str {
+    let ext = std::path::Path::new(filename)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "zip" => "application/zip",
+        "rar" => "application/vnd.rar",
+        "7z" => "application/x-7z-compressed",
+        "mp4" => "video/mp4",
+        "mp3" => "audio/mpeg",
+        _ => "application/octet-stream",
+    }
+}
+
+fn sanitize_attachment_name(raw: &str) -> Result<(String, &'static str), ApiError> {
+    let base = std::path::Path::new(raw)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() {
+        return Err(ApiError::bad("invalid_attachment", "附件文件名不能为空"));
+    }
+    let safe: String = base
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || "<>:\"/\\|?*".contains(ch) {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    if safe.chars().count() > 120 {
+        return Err(ApiError::bad(
+            "invalid_attachment",
+            "附件文件名不能超过 120 个字符",
+        ));
+    }
+    let ext = std::path::Path::new(&safe)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if BLOCKED_ATTACHMENT_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(ApiError::bad(
+            "blocked_attachment",
+            format!("不允许发送 .{ext} 类型附件"),
+        ));
+    }
+    Ok((safe.clone(), attachment_mime(&safe)))
+}
+
+#[derive(Debug, Deserialize)]
+struct UploadAttachmentBody {
+    filename: String,
+    data: String,
+}
+
+async fn upload_attachment(
+    State(state): State<AppState>,
+    Json(body): Json<UploadAttachmentBody>,
+) -> Result<Json<Value>, ApiError> {
+    let raw_data = body
+        .data
+        .split_once("base64,")
+        .map(|(_, value)| value)
+        .unwrap_or(&body.data);
+    let bytes = BASE64_STANDARD
+        .decode(raw_data.trim())
+        .map_err(|_| ApiError::bad("invalid_attachment", "附件内容不是有效的 base64"))?;
+    if bytes.is_empty() {
+        return Err(ApiError::bad("invalid_attachment", "附件内容为空"));
+    }
+    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+        return Err(ApiError::bad(
+            "attachment_too_large",
+            "单个附件不能超过 10 MB",
+        ));
+    }
+    let (filename, mime) = sanitize_attachment_name(&body.filename)?;
+
+    let root = state.db.data_dir().join("attachments");
+    let target_dir = root.join(uuid::Uuid::new_v4().simple().to_string());
+    std::fs::create_dir_all(&target_dir)
+        .map_err(|err| ApiError::bad("attachment_write", format!("创建附件目录失败：{err}")))?;
+    let path = target_dir.join(&filename);
+    std::fs::write(&path, &bytes)
+        .map_err(|err| ApiError::bad("attachment_write", format!("写入附件失败：{err}")))?;
+
+    Ok(Json(json!({
+        "path": path.to_string_lossy(),
+        "filename": filename,
+        "mime": mime,
+        "size": bytes.len(),
+    })))
+}
+
+fn prepare_campaign_attachments(
+    state: &AppState,
+    paths: &[String],
+) -> Result<Vec<NewCampaignAttachment>, ApiError> {
+    if paths.len() > MAX_ATTACHMENTS {
+        return Err(ApiError::bad(
+            "too_many_attachments",
+            format!("最多添加 {MAX_ATTACHMENTS} 个附件"),
+        ));
+    }
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = state.db.data_dir().join("attachments");
+    let root = std::fs::canonicalize(&root)
+        .map_err(|_| ApiError::bad("attachment_missing", "附件目录不存在，请重新上传"))?;
+
+    let mut result = Vec::new();
+    let mut seen = Vec::new();
+    let mut total = 0u64;
+    for raw in paths {
+        let canonical = std::fs::canonicalize(raw)
+            .map_err(|_| ApiError::bad("attachment_missing", "附件不存在，请重新上传"))?;
+        if !canonical.starts_with(&root) {
+            return Err(ApiError::bad(
+                "attachment_forbidden",
+                "只能使用通过上传接口保存的附件",
+            ));
+        }
+        if seen.contains(&canonical) {
+            continue;
+        }
+        seen.push(canonical.clone());
+        let metadata = std::fs::metadata(&canonical)
+            .map_err(|_| ApiError::bad("attachment_missing", "附件不存在"))?;
+        if !metadata.is_file() {
+            return Err(ApiError::bad("attachment_invalid", "附件必须是文件"));
+        }
+        let size = metadata.len();
+        if size > MAX_ATTACHMENT_BYTES {
+            return Err(ApiError::bad(
+                "attachment_too_large",
+                "单个附件不能超过 10 MB",
+            ));
+        }
+        total += size;
+        if total > MAX_ATTACHMENT_TOTAL_BYTES {
+            return Err(ApiError::bad(
+                "attachment_total_too_large",
+                "附件总大小不能超过 15 MB",
+            ));
+        }
+        let filename = canonical
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("attachment")
+            .to_string();
+        let (filename, mime) = sanitize_attachment_name(&filename)?;
+        result.push(NewCampaignAttachment {
+            path: canonical.to_string_lossy().to_string(),
+            filename,
+            mime: mime.to_string(),
+            size: size as i64,
+        });
+    }
+    Ok(result)
 }
 
 async fn campaign_stats(

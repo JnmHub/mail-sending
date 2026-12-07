@@ -104,6 +104,25 @@ pub struct CampaignDto {
     pub finished_at: f64,
     pub group_id: i64,
     pub coupon_enabled: bool,
+    pub attachments: Vec<CampaignAttachment>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CampaignAttachment {
+    pub id: i64,
+    pub filename: String,
+    pub mime: String,
+    pub size: i64,
+    #[serde(skip)]
+    pub path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewCampaignAttachment {
+    pub path: String,
+    pub filename: String,
+    pub mime: String,
+    pub size: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -237,6 +256,7 @@ fn campaign_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CampaignDto> {
         finished_at: row.get(14)?,
         group_id: row.get(15)?,
         coupon_enabled: row.get::<_, i64>(16)? != 0,
+        attachments: Vec::new(),
     })
 }
 
@@ -387,6 +407,10 @@ impl Db {
         if version < 8 {
             conn.execute_batch(include_str!("../migrations/008_coupons.sql"))?;
             conn.execute_batch("PRAGMA user_version = 8;")?;
+        }
+        if version < 9 {
+            conn.execute_batch(include_str!("../migrations/009_campaign_attachments.sql"))?;
+            conn.execute_batch("PRAGMA user_version = 9;")?;
         }
         drop(conn);
         // 上次进程中断时 status=sending 的 job 结果未知，按 §17.4 退回队列（Q5）。
@@ -1201,7 +1225,11 @@ impl Db {
              FROM campaigns ORDER BY id DESC",
         )?;
         let rows = stmt.query_map([], campaign_from_row)?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let mut campaigns = rows.collect::<Result<Vec<_>, _>>()?;
+        for campaign in &mut campaigns {
+            campaign.attachments = self.campaign_attachments(campaign.id)?;
+        }
+        Ok(campaigns)
     }
 
     pub fn campaign(&self, id: i64) -> anyhow::Result<Option<CampaignDto>> {
@@ -1216,7 +1244,66 @@ impl Db {
                 campaign_from_row,
             )
             .optional()?;
-        Ok(row)
+        let Some(mut campaign) = row else {
+            return Ok(None);
+        };
+        campaign.attachments = self.campaign_attachments(id)?;
+        Ok(Some(campaign))
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        self.path.parent().unwrap_or_else(|| Path::new("."))
+    }
+
+    pub fn replace_campaign_attachments(
+        &self,
+        campaign_id: i64,
+        attachments: &[NewCampaignAttachment],
+    ) -> anyhow::Result<()> {
+        let mut conn = self.open()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM campaign_attachments WHERE campaign_id = ?1",
+            [campaign_id],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO campaign_attachments
+                 (campaign_id, path, filename, mime, size, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            let now = now();
+            for item in attachments {
+                stmt.execute(params![
+                    campaign_id,
+                    item.path,
+                    item.filename,
+                    item.mime,
+                    item.size,
+                    now
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn campaign_attachments(&self, campaign_id: i64) -> anyhow::Result<Vec<CampaignAttachment>> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, filename, mime, size, path
+             FROM campaign_attachments WHERE campaign_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([campaign_id], |row| {
+            Ok(CampaignAttachment {
+                id: row.get(0)?,
+                filename: row.get(1)?,
+                mime: row.get(2)?,
+                size: row.get(3)?,
+                path: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn start_campaign(&self, id: i64) -> anyhow::Result<()> {
