@@ -1,7 +1,8 @@
-//! 单 worker 群发循环（规范 §17.3）。
+//! 多 worker 群发循环（规范 §17.3）。
 //!
-//! 全局只跑一个循环：挑一个 running campaign → 挑一个到期 job → 挑可用账号 →
-//! 换票 → SMTP → 按结果落库 → 等 `gap_seconds`。暂停/终止只改数据库状态。
+//! 多个 worker 并发：挑一个 running campaign → 原子领取一个到期 job → 挑可用账号 →
+//! 换票 → SMTP → 按结果落库 → 等 `gap_seconds`。账号用进程内租约避免同时使用，
+//! job 用数据库事务原子领取；暂停/终止仍只改数据库状态。
 
 use crate::{
     api::AppState,
@@ -13,54 +14,111 @@ use crate::{
     templates,
     tokens::TokenError,
 };
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+const MAX_WORKERS: usize = 20;
+const DEFAULT_CONCURRENCY: usize = 4;
 
 pub fn spawn(state: AppState) {
-    tokio::spawn(async move {
-        tracing::info!("群发 worker 已启动");
-        let mut last_maintenance = Instant::now();
-        loop {
-            if last_maintenance.elapsed() >= Duration::from_secs(60) {
-                if let Err(err) = state.db.maintenance() {
-                    tracing::warn!("worker 维护失败: {err}");
+    let desired = Arc::new(AtomicUsize::new(read_concurrency(&state)));
+
+    // 配置与维护任务：定期读取并发设置，改动无需重启。
+    {
+        let state = state.clone();
+        let desired = desired.clone();
+        tokio::spawn(async move {
+            let mut last_maintenance = Instant::now();
+            loop {
+                if let Ok(Some(value)) = state.db.meta_get("scheduler_concurrency") {
+                    if let Ok(count) = value.parse::<usize>() {
+                        let next = count.clamp(1, MAX_WORKERS);
+                        let previous = desired.swap(next, Ordering::Relaxed);
+                        if previous != next {
+                            tracing::info!("发送并发调整为 {next}");
+                        }
+                    }
                 }
-                last_maintenance = Instant::now();
+                if last_maintenance.elapsed() >= Duration::from_secs(60) {
+                    if let Err(err) = state.db.maintenance() {
+                        tracing::warn!("worker 维护失败: {err}");
+                    }
+                    last_maintenance = Instant::now();
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
             }
+        });
+    }
 
-            let campaign = match state.db.pick_running_campaign() {
-                Ok(Some(campaign)) => campaign,
-                Ok(None) => {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    continue;
-                }
-                Err(err) => {
-                    tracing::error!("读取 running campaign 失败: {err}");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
-                }
-            };
+    for index in 0..MAX_WORKERS {
+        let state = state.clone();
+        let desired = desired.clone();
+        tokio::spawn(async move {
+            worker_loop(state, index, desired).await;
+        });
+    }
+    tracing::info!(
+        "群发 worker 已启动，当前并发 {}，上限 {MAX_WORKERS}",
+        desired.load(Ordering::Relaxed)
+    );
+}
 
-            match tick(&state, &campaign).await {
-                Ok(wait) => tokio::time::sleep(wait).await,
-                Err(err) => {
-                    tracing::error!("campaign {} tick 失败: {err:#}", campaign.id);
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
+fn read_concurrency(state: &AppState) -> usize {
+    state
+        .db
+        .meta_get("scheduler_concurrency")
+        .ok()
+        .flatten()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_CONCURRENCY)
+        .clamp(1, MAX_WORKERS)
+}
+
+async fn worker_loop(state: AppState, index: usize, desired: Arc<AtomicUsize>) {
+    loop {
+        if index >= desired.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        let campaign = match state.db.pick_running_campaign() {
+            Ok(Some(campaign)) => campaign,
+            Ok(None) => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            Err(err) => {
+                tracing::error!("读取 running campaign 失败: {err}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+        match tick(&state, &campaign).await {
+            Ok(wait) => tokio::time::sleep(wait).await,
+            Err(err) => {
+                tracing::error!("campaign {} tick 失败: {err:#}", campaign.id);
+                tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }
-    });
+    }
 }
 
 async fn tick(state: &AppState, campaign: &CampaignDto) -> anyhow::Result<Duration> {
     let now = db::now();
-    let Some(mut job) = state.db.next_queued_job(campaign.id, now)? else {
+    let Some(mut job) = state.db.claim_next_job(campaign.id, now)? else {
         state.db.finish_campaign_if_idle(campaign.id)?;
         return Ok(Duration::from_secs(2));
     };
 
-    let Some(sender) = choose_sender(state, campaign, &job, db::now())? else {
+    let Some((sender, _lease)) = choose_sender(state, campaign, &job, db::now())? else {
+        state.db.job_requeue(job.id, "")?;
         tracing::warn!(
-            "campaign {} 没有可用账号（配额/冷却/间隔），30 秒后重试",
+            "campaign {} 没有可用账号（配额/冷却/间隔/正在发送），30 秒后重试",
             campaign.id
         );
         return Ok(Duration::from_secs(30));
@@ -142,14 +200,7 @@ async fn tick(state: &AppState, campaign: &CampaignDto) -> anyhow::Result<Durati
     match outcome {
         SendOutcome::Sent { message_id, .. } => {
             mark_sent(state, campaign, &job, &sender, &message_id)?;
-            let sent = campaign.sent + 1;
-            if campaign.batch_size > 0
-                && campaign.batch_interval > 0.0
-                && sent % campaign.batch_size == 0
-            {
-                return Ok(Duration::from_secs_f64(campaign.batch_interval));
-            }
-            Ok(Duration::from_secs_f64(campaign.gap_seconds.max(0.5)))
+            Ok(post_send_wait(state, campaign))
         }
         SendOutcome::Failed(SendFailure::Auth(detail)) => {
             // 换一次票再试；仍失败说明授权已废。
@@ -162,7 +213,7 @@ async fn tick(state: &AppState, campaign: &CampaignDto) -> anyhow::Result<Durati
                 Ok(token) => match deliver(&job, &sender, &token).await {
                     SendOutcome::Sent { message_id, .. } => {
                         mark_sent(state, campaign, &job, &sender, &message_id)?;
-                        Ok(Duration::from_secs_f64(campaign.gap_seconds.max(0.5)))
+                        Ok(post_send_wait(state, campaign))
                     }
                     SendOutcome::Failed(failure) => {
                         finish_failure(state, campaign, &job, &sender, failure)
@@ -186,6 +237,25 @@ async fn tick(state: &AppState, campaign: &CampaignDto) -> anyhow::Result<Durati
         SendOutcome::Failed(failure) => {
             finish_failure(state, campaign, &job, &sender, failure)
         }
+    }
+}
+
+fn post_send_wait(state: &AppState, campaign: &CampaignDto) -> Duration {
+    let sent = state
+        .db
+        .campaign(campaign.id)
+        .ok()
+        .flatten()
+        .map(|item| item.sent)
+        .unwrap_or(campaign.sent + 1);
+    if campaign.batch_size > 0
+        && campaign.batch_interval > 0.0
+        && sent > 0
+        && sent % campaign.batch_size == 0
+    {
+        Duration::from_secs_f64(campaign.batch_interval)
+    } else {
+        Duration::from_secs_f64(campaign.gap_seconds.max(0.5))
     }
 }
 
@@ -391,12 +461,25 @@ async fn deliver(job: &JobDto, sender: &SenderDto, token: &str) -> SendOutcome {
     }
 }
 
+struct SenderLease {
+    id: i64,
+    busy: Arc<Mutex<HashSet<i64>>>,
+}
+
+impl Drop for SenderLease {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = self.busy.lock() {
+            busy.remove(&self.id);
+        }
+    }
+}
+
 fn choose_sender(
     state: &AppState,
     campaign: &CampaignDto,
     job: &JobDto,
     now: f64,
-) -> anyhow::Result<Option<SenderDto>> {
+) -> anyhow::Result<Option<(SenderDto, SenderLease)>> {
     let mut ids = vec![job.sender_id];
     for id in &campaign.sender_ids {
         if *id != job.sender_id {
@@ -404,7 +487,12 @@ fn choose_sender(
         }
     }
 
+    let busy = state.sender_busy.clone();
+    let mut busy = busy.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     for id in ids {
+        if busy.contains(&id) {
+            continue;
+        }
         let Some(sender) = state.db.sender(id)? else {
             continue;
         };
@@ -425,7 +513,14 @@ fn choose_sender(
         if sender.last_sent_at > 0.0 && now - sender.last_sent_at < campaign.gap_seconds {
             continue;
         }
-        return Ok(Some(sender));
+        busy.insert(sender.id);
+        return Ok(Some((
+            sender,
+            SenderLease {
+                id: id,
+                busy: state.sender_busy.clone(),
+            },
+        )));
     }
     Ok(None)
 }
@@ -513,7 +608,7 @@ mod tests {
         let picked = choose_sender(&state, &campaign, &job(1), db::now())
             .unwrap()
             .unwrap();
-        assert_eq!(picked.id, 2);
+        assert_eq!(picked.0.id, 2);
     }
 
     #[test]
@@ -542,5 +637,47 @@ mod tests {
         assert!(choose_sender(&state, &campaign, &job(1), db::now())
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn claims_each_job_once() {
+        let (_dir, state) = setup();
+        let conn = state.db.open().unwrap();
+        for _ in 0..2 {
+            conn.execute(
+                "INSERT INTO jobs (campaign_id, recipient_id, sender_id, to_email, subject, body,
+                                   format, status, scheduled_at)
+                 VALUES (1, 1, 2, 'r@example.com', 's', 'b', 'text', 'queued', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let first = state.db.claim_next_job(1, db::now()).unwrap().unwrap();
+        let second = state.db.claim_next_job(1, db::now()).unwrap().unwrap();
+        assert_ne!(first.id, second.id);
+        assert!(state.db.claim_next_job(1, db::now()).unwrap().is_none());
+    }
+
+    #[test]
+    fn sender_lease_blocks_duplicate_sender() {
+        let (_dir, state) = setup();
+        let campaign = state.db.campaign(1).unwrap().unwrap();
+        let first = choose_sender(&state, &campaign, &job(1), db::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.0.id, 2);
+
+        // 2 号被当前租约占用，1 号今日配额已满 → 没有可用账号
+        assert!(choose_sender(&state, &campaign, &job(1), db::now())
+            .unwrap()
+            .is_none());
+
+        drop(first);
+        let third = choose_sender(&state, &campaign, &job(1), db::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(third.0.id, 2);
     }
 }

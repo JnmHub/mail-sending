@@ -84,6 +84,8 @@
 | 27 | 发信前创建兑换码 | 每人一码、失败重试、不发送无券邮件 | [x] mock 生成 1 码并写入 job；重试生成数仍为 1 |
 | 28 | 个性化正文 | 变量 + 自动文案 + 逐客户手动编辑 | [x] 正文替换 `{{auto_message}}/{{score}}/{{coupon_code}}`；PATCH 单封成功 |
 | 29 | 客户列表排序 | 列头切换升降序，排序后分页 | [x] 余额降序首行 10.00、升序首行 0.00；邮箱/时间/评分均生效 |
+| 30 | 多 worker 并发发送 | 并发可调，同一账号不并发送 | [x] 设置 4→8 生效；job 原子领取、sender 租约单测 |
+| 31 | 批量节奏可调 | 批量大小/间隔在新建任务里可改 | [x] 表单值写入 campaign；0 关闭批次暂停 |
 
 ## D. 业务不变量测试（对应 §15 R1–R11）
 
@@ -106,13 +108,16 @@
 | R15 无券不发送 | 券创建失败时 job 不进入 SMTP | [x] `ensure_coupon` 在 `set_job_sending` 前返回；失败走 `job_coupon_retry` |
 | R16 券幂等 | 同一 job 重试不重复生成 | [x] `Idempotency-Key: mailer-job-<id>`；mock 生成数保持 1 |
 | R17 到期时间按发信算 | 长任务后半段不能发已过期券 | [x] job 存 `coupon_expires_in_days`，发信前重新计算 `expires_at` |
+| R18 job 原子领取 | 两个 worker 不能领同一封 | [x] `claim_next_job` 事务 + 单测两次领取 id 不同 |
+| R19 账号租约 | 同一 sender 同一时刻只有一个在途 | [x] `sender_lease_blocks_duplicate_sender` 单测 |
+| R20 并发不越配额 | 并发仍受日配额/任务配额/间隔约束 | [x] 账号租约内检查配额/冷却/间隔；发信后更新 `sent_today` |
 
 ## E. 代码骨架验收（v0.3）
 
 | 检查 | 命令 | 状态 |
 |---|---|---|
 | 前端类型检查 + 构建 | `cd ui && npm run build` | [x] 通过 |
-| `cargo test`（健壮性） | `cargo test` | [x] 41 passed（含 Excel/自动核对/中英文退信/sub2api 评分/优惠券规则） |
+| `cargo test`（健壮性） | `cargo test` | [x] 43 passed（含 Excel/自动核对/中英文退信/sub2api/优惠券/并发领取与租约） |
 | 无头 API | `MAILER_NO_WINDOW=1 cargo run` 后 `curl /api/mailer/health` | [x] 通过（端口 17395） |
 | 导入 50 个账号 | 前端「导入账号」或 POST `/senders/import` | [x] 新增 50、重复导入 50 条全部跳过 |
 | 单个账号换票 | POST `/senders/{id}/verify` | [x] 49/50 通过；#1 AADSTS70000 |
@@ -134,7 +139,7 @@
 | 554 真实触发 | 账号 2 当天第 5 封 | [x] `OutboundSpamException` → `throttled`，预检直接拒绝 |
 | 关闭到托盘 | 向窗口发 WM_CLOSE | [x] `IsWindowVisible=false`，进程与 API 继续 |
 | 自定义标题栏 | `decorations=false` + 前端 TitleBar | [x] 拖动区/最小化/最大化/关闭；`WS_THICKFRAME` 可缩放 |
-| NSIS 安装包 | `npm run desktop:build` | [x] 5.13 MiB，`target/release/bundle/nsis/` |
+| NSIS 安装包 | `npm run desktop:build` | [x] 5.15 MiB，`target/release/bundle/nsis/` |
 | 七个页面 | 浏览器实测 | [x] 账号/收件人/外部客户/模板/优惠券/群发/日志均可导航 |
 | sub2api 接口 | `PUT/GET /integrations/sub2api`、`/test`、`/sync` | [x] 保存配置、测试连接 total=120、同步 120 条 |
 | sub2api 筛选 | `GET /integrations/sub2api/customers` | [x] status+时间区间+min_score 返回 13 人，按评分降序 |
@@ -144,6 +149,9 @@
 | 券码幂等 | 发信重试/重启 | [x] 同一 `Idempotency-Key` 重试，mock 生成数仍为 1 |
 | 单封编辑 | `PATCH /campaigns/1/jobs/2` | [x] 主题/正文更新成功，状态仍 queued |
 | 客户排序 | `GET /integrations/sub2api/customers?sort_by=&sort_order=` | [x] 余额升降序、邮箱升降序、最后活跃/注册时间、评分、并发均验证 |
+| 并发设置 | `GET/PUT /settings/scheduler` | [x] 默认 4；PUT 8 返回成功，日志「发送并发调整为 8」 |
+| 并发领取 | `claim_next_job` / `cargo test` | [x] 两个 job 两次领取 id 不同；第三次返回 none |
+| 账号租约 | `choose_sender` / `cargo test` | [x] 租约未释放时同一 sender 不被再次选中 |
 | Tauri 窗口 | `cargo run` | [x] 1280×820，shadcn 界面渲染正常 |
 | 生产构建 | `npm run desktop:build -- --no-bundle` | [x] 嵌入 `ui/dist`，`custom-protocol` 生效 |
 
@@ -202,4 +210,9 @@
 | 2026-12-06 | 客户页抽屉与分页 | 通过 | 连接/筛选移入右侧抽屉；列表卡片填满高度，分页固定底部且第 2 页可翻；980px 最小列宽下全部列可见 |
 | 2026-12-06 | 客户页布局生产构建 | 通过 | 抽屉/分页/排序构建入包；`mail-sending_0.3.0_x64-setup.exe` 5.14 MiB |
 | 2026-12-06 | 抽屉边距统一 | 通过 | 去掉抽屉内嵌套卡片边框与双重内边距；标题、正文、表单统一 16px 左边距，字段间距 16px |
+| 2026-12-07 | 发送并发设置 | 通过 | 默认 4；`PUT /settings/scheduler {concurrency:8}` 返回成功，5 秒内日志显示「发送并发调整为 8」 |
+| 2026-12-07 | job 原子领取 | 通过 | `claim_next_job` 连续领取两个 job id 不同，第三次为空；事务 `BEGIN IMMEDIATE` |
+| 2026-12-07 | 账号租约 | 通过 | 租约未释放时同一 sender 不再被选中；释放后恢复 |
+| 2026-12-07 | 批量节奏 | 通过 | 新建任务表单新增批量大小/间隔；API 写入 campaign，0 关闭批次暂停 |
+| 2026-12-07 | 多 worker 生产构建 | 通过 | `cargo test` 43 passed；`cargo test` 含原子领取/账号租约；安装包 5.15 MiB |
 

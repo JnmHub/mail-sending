@@ -24,7 +24,13 @@ use axum::{
 use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{convert::Infallible, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    convert::Infallible,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 #[derive(Clone)]
@@ -32,6 +38,7 @@ pub struct AppState {
     pub db: Arc<Db>,
     pub http: reqwest::Client,
     pub tokens: Arc<TokenCache>,
+    pub sender_busy: Arc<Mutex<HashSet<i64>>>,
 }
 
 impl AppState {
@@ -44,6 +51,7 @@ impl AppState {
             db: Arc::new(db),
             http,
             tokens: Arc::new(TokenCache::default()),
+            sender_busy: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 }
@@ -139,6 +147,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/mailer/coupons/rules/{id}",
             patch(update_coupon_rule).delete(delete_coupon_rule),
+        )
+        .route(
+            "/api/mailer/settings/scheduler",
+            get(get_scheduler_settings).put(save_scheduler_settings),
         )
         .route(
             "/api/mailer/campaigns/{id}/check-sent",
@@ -2063,6 +2075,50 @@ async fn delete_coupon_rule(
         ));
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+const MAX_SCHEDULER_CONCURRENCY: i64 = 20;
+
+async fn get_scheduler_settings(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let concurrency = state
+        .db
+        .meta_get("scheduler_concurrency")
+        .map_err(ApiError::db)?
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(4)
+        .clamp(1, MAX_SCHEDULER_CONCURRENCY);
+    Ok(Json(json!({
+        "concurrency": concurrency,
+        "max": MAX_SCHEDULER_CONCURRENCY,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SchedulerSettingsBody {
+    concurrency: i64,
+}
+
+async fn save_scheduler_settings(
+    State(state): State<AppState>,
+    Json(body): Json<SchedulerSettingsBody>,
+) -> Result<Json<Value>, ApiError> {
+    if !(1..=MAX_SCHEDULER_CONCURRENCY).contains(&body.concurrency) {
+        return Err(ApiError::bad(
+            "invalid_concurrency",
+            format!("并发数必须在 1–{MAX_SCHEDULER_CONCURRENCY}"),
+        ));
+    }
+    state
+        .db
+        .meta_set("scheduler_concurrency", &body.concurrency.to_string())
+        .map_err(ApiError::db)?;
+    Ok(Json(json!({
+        "ok": true,
+        "concurrency": body.concurrency,
+        "max": MAX_SCHEDULER_CONCURRENCY,
+    })))
 }
 
 async fn campaign_stats(

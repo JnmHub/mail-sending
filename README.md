@@ -6,7 +6,7 @@
 - **产品层**：发件账号池 × 收件人 × 模板 × 配额 → 单收件人队列 → 实时进度
 
 > **当前状态：v0.3 群发闭环 + sub2api 外部客户 / 优惠券对接可运行。**
-> 已完成：Tauri 窗口、SQLite、账号池、收件人分组与 Excel 导入、模板、群发任务与单 worker 队列、
+> 已完成：Tauri 窗口、SQLite、账号池、收件人分组与 Excel 导入、模板、群发任务与多 worker 队列、
 > SMTP XOAUTH2 真实投递、配额/冷却/跨日重置、SSE 进度、自动 IMAP Sent 核对、
 > 中英文退信扫描、四类列表多选批量操作、sub2api 客户同步/活跃评分/时间筛选/导入分组、
 > 优惠券规则与发信前自动创建兑换码、逐客户个性化正文与手动编辑、
@@ -73,7 +73,7 @@ src-tauri/          Rust 后端 + Tauri 宿主
   src/api.rs        REST：账号/收件人/模板/群发/SSE/sub2api/优惠券
   src/sub2api.rs    sub2api 管理员 API 客户端、缓存与活跃评分
   src/coupons.rs    优惠券规则匹配、自动文案与券信息
-  src/scheduler.rs  单 worker 群发循环
+  src/scheduler.rs  多 worker 群发循环（并发可调，账号租约 + job 原子领取）
   src/campaigns.rs  容量预估与队列生成
   src/templates.rs  变量校验、渲染、HTML 降级
   src/recipients.rs 收件人文本解析与去重
@@ -120,7 +120,7 @@ run/                本地凭据（gitignore，勿提交）
 - [x] SQLite schema、账号导入、换票探活
 - [x] SMTP 单封投递（lettre + XOAUTH2 + 中文编码）
 - [x] 收件人导入/去重、分组与 Excel 导入、模板 CRUD/复制/预览
-- [x] 群发任务按收件人分组选人、队列生成、单 worker 轮转、SSE 进度
+- [x] 群发任务按收件人分组选人、队列生成、多 worker 并发轮转、SSE 进度
 - [x] 配额/冷却/跨日重置与 token 缓存
 - [x] IMAP Sent 核对（自动 + 手动）与中英文退信扫描
 - [x] 托盘常驻（关闭窗口不退出）与 NSIS 安装包
@@ -128,6 +128,7 @@ run/                本地凭据（gitignore，勿提交）
 - [x] sub2api 客户同步、活跃评分与时间筛选、一键导入收件人分组
 - [x] 优惠券规则（评分/余额/时间条件）与发信前创建 sub2api 兑换码
 - [x] 个性化正文变量、自动文案与逐客户手动编辑
+- [x] 发送并发可调（1–20），账号租约避免同一账号并发，job 原子领取
 - [ ] 断点续跑人工确认
 - [ ] 代码签名 / 自动更新
 - [ ] 按 [验收清单](docs/acceptance.md) 完整验收

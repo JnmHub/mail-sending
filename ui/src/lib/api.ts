@@ -40,6 +40,11 @@ export interface Health {
   port: number
 }
 
+export interface SchedulerSettings {
+  concurrency: number
+  max: number
+}
+
 export interface ImportIssue {
   line: number
   reason: string
@@ -550,6 +555,13 @@ export const api = {
     request<{ ok: boolean }>(`/coupons/rules/${id}`, { method: "DELETE" }),
   campaignStats: (id: number) =>
     request<CampaignStats>(`/campaigns/${id}/stats`),
+  schedulerSettings: () =>
+    request<SchedulerSettings>("/settings/scheduler"),
+  saveSchedulerSettings: (concurrency: number) =>
+    request<{ ok: boolean; concurrency: number; max: number }>(
+      "/settings/scheduler",
+      { method: "PUT", body: JSON.stringify({ concurrency }) },
+    ),
   checkCampaignSent: (id: number) =>
     request<CheckSentResult>(`/campaigns/${id}/check-sent`, { method: "POST" }),
   scanBounces: (id: number) =>

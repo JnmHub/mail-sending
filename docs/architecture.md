@@ -40,7 +40,7 @@
 | 收件人 | `recipients.rs` + `excel.rs` | ✅ | 文本/CSV/Excel 导入、分组、全局去重、退订 |
 | 模板 | `templates.rs` | ✅ | 变量白名单、渲染、HTML→纯文本降级 |
 | 队列生成 | `campaigns.rs` | ✅ | 容量预估、按收件人摊平成单地址 job |
-| 调度 | `scheduler.rs` | ✅ | 全局单 worker、配额/冷却/间隔、暂停/终止 |
+| 调度 | `scheduler.rs` | ✅ | 多 worker、账号租约、job 原子领取、配额/冷却/间隔、暂停/终止 |
 | API | `api.rs` | ✅ | 账号/收件人/模板/群发/SSE |
 | GUI | `ui/`（React + shadcn） | ✅ | 七个页面全部可用 |
 | Verifier | `imap_check.rs` + `verifier.rs` | ✅ | 自动/手动 Sent 核对 + 中英文退信扫描 |
@@ -133,6 +133,7 @@
 | `PATCH/DELETE` | `/api/mailer/coupons/rules/{id}` | 修改 / 删除规则 |
 | `GET` | `/api/mailer/campaigns/{id}/jobs/{job_id}` | 单封邮件详情（含 body 与券信息） |
 | `PATCH` | `/api/mailer/campaigns/{id}/jobs/{job_id}` | 修改排队中邮件的主题/正文 |
+| `GET/PUT` | `/api/mailer/settings/scheduler` | 读取/设置发送并发（1–20） |
 
 `test-send` 请求体：`{to, subject, text, html?, display_name?}`。`text` 始终必填；`html` 存在时
 邮件为 `multipart/alternative`（§16.1）。返回 `{ok, message_id, warnings}`，业务失败也返回 200。
@@ -144,7 +145,7 @@
   不变量不变（仍是一封一个收件人）。
 - **去重窗口固定 30 天**：`dedupe_days` 尚未做成任务参数（Q7）。
 - **HTML 降级由 `html_to_text` 自动生成**：Q6 选择「自动转换」，模板只存一份 HTML。
-- **单 worker**：全局串行，够用且不易触发风控（Q11）。
+- **多 worker + 账号租约**：默认 4 个 worker（可调 1–20），同一发件账号用进程内租约保证同时只有一个在途请求；job 用 `BEGIN IMMEDIATE` 事务原子领取（Q11）。
 
 ### 2.6 IMAP 核对（v0.3）
 
@@ -212,6 +213,21 @@
 - **实测**：mock sub2api 生成兑换码 1 次；job 正文 `{{coupon_code}}` 被替换为 `MOCK-…`；
   token 失败重试时 mock 生成数仍为 1，确认 `Idempotency-Key` 生效。
 
+### 2.11 多 worker 并发发送（v0.6）
+
+- **并发模型**：启动 20 个常驻 worker，但只有前 N 个活跃；N 从 `app_meta.scheduler_concurrency`
+  读取，默认 4、范围 1–20，修改后 5 秒内生效，无需重启。
+- **job 原子领取**：`claim_next_job` 用 `BEGIN IMMEDIATE` 事务查询并 `UPDATE status='sending'`，
+  多个 worker 不会领到同一封。
+- **账号租约**：`AppState.sender_busy` 记录正在发送的 sender id；`choose_sender` 在同一把锁内
+  检查配额/冷却/间隔并占位，返回 RAII 租约，发送结束自动释放。同一账号同一时刻最多一个在途请求。
+- **配额不变**：并发只让不同账号同时发；单账号仍受 `day_quota`、`per_sender_cap`、
+  `gap_seconds`、554 冷却约束（R4–R7）。
+- **批次间隔**：每封成功后读取 campaign 最新 `sent`；达到 `batch_size` 的倍数时该 worker
+  等待 `batch_interval`。新建任务 UI 可直接调整批量大小/间隔，0 表示关闭批次暂停。
+- **实测**：`GET/PUT /settings/scheduler` 返回 4 → 8，日志出现「发送并发调整为 8」；
+  单测覆盖 job 只被领取一次、同一 sender 租约互斥；`cargo test` 43 passed。
+
 ## 3. 关键流程
 
 ### 3.1 发一封信
@@ -225,8 +241,8 @@
 7. 按结果落库：`sent` / `throttled`（账号冷却 24h）/ `failed`（550）/ 重试（transient，指数退避，最多 3 次）。
 8. 写 `events`；更新 `campaigns.sent/failed`；更新 `recipients`。
 
-> v0.3 已把第 1–8 步接到 `scheduler.rs`：全局单 worker 挑 job、按配额选号、暂停/终止与 SSE 统计；
-> v0.5 在换票前插入 `ensure_coupon`。
+> v0.3 已把第 1–8 步接到 `scheduler.rs`：多 worker 挑 job、按配额选号、暂停/终止与 SSE 统计；
+> v0.5 在换票前插入 `ensure_coupon`；v0.6 增加可调并发与账号租约。
 
 ### 3.2 断点续跑
 

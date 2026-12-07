@@ -100,6 +100,9 @@ export function CampaignsPage() {
   const [templates, setTemplates] = useState<Template[]>([])
   const [groups, setGroups] = useState<Group[]>([])
   const [couponRuleCount, setCouponRuleCount] = useState(0)
+  const [concurrency, setConcurrency] = useState(4)
+  const [maxConcurrency, setMaxConcurrency] = useState(20)
+  const [savingConcurrency, setSavingConcurrency] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
@@ -109,6 +112,8 @@ export function CampaignsPage() {
     group_id: 0,
     per_sender_cap: 4,
     gap_seconds: 3,
+    batch_size: 5,
+    batch_interval: 45,
     coupon_enabled: true,
     selected: [] as number[],
   })
@@ -159,6 +164,18 @@ export function CampaignsPage() {
   }, [load])
 
   useEffect(() => {
+    api
+      .schedulerSettings()
+      .then((settings) => {
+        setConcurrency(settings.concurrency)
+        setMaxConcurrency(settings.max)
+      })
+      .catch(() => {
+        // 保留默认值
+      })
+  }, [])
+
+  useEffect(() => {
     const timer = window.setInterval(() => void load(), 4000)
     return () => window.clearInterval(timer)
   }, [load])
@@ -181,6 +198,8 @@ export function CampaignsPage() {
       group_id: groups[0]?.id ?? 0,
       per_sender_cap: 4,
       gap_seconds: 3,
+      batch_size: 5,
+      batch_interval: 45,
       coupon_enabled: true,
       selected: usableSenders.map((sender) => sender.id),
     })
@@ -218,8 +237,8 @@ export function CampaignsPage() {
         coupon_enabled: form.coupon_enabled,
         per_sender_cap: form.per_sender_cap,
         gap_seconds: form.gap_seconds,
-        batch_size: 5,
-        batch_interval: 45,
+        batch_size: form.batch_size,
+        batch_interval: form.batch_interval,
       })
       setEstimate(result.estimate)
       toast.success("任务已创建", {
@@ -422,6 +441,28 @@ export function CampaignsPage() {
     }
   }
 
+  async function changeConcurrency(value: string) {
+    const next = Number(value)
+    if (!Number.isFinite(next)) return
+    const previous = concurrency
+    setSavingConcurrency(true)
+    setConcurrency(next)
+    try {
+      const result = await api.saveSchedulerSettings(next)
+      setConcurrency(result.concurrency)
+      toast.success(`发送并发已设为 ${result.concurrency}`, {
+        description: "受发件账号日配额与单账号间隔限制，实际吞吐以此为准",
+      })
+    } catch (err) {
+      setConcurrency(previous)
+      toast.error("设置并发失败", {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setSavingConcurrency(false)
+    }
+  }
+
   const selectedCount = form.selected.length
 
   return (
@@ -431,6 +472,27 @@ export function CampaignsPage() {
           <span className="text-muted-foreground">账号池</span>
           <ChevronRight className="size-3.5 text-muted-foreground" />
           <span className="font-medium">群发任务</span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <span className="text-xs text-muted-foreground">发送并发</span>
+          <Select
+            value={String(concurrency)}
+            onValueChange={(value) => void changeConcurrency(value)}
+            disabled={savingConcurrency}
+          >
+            <SelectTrigger size="sm" className="w-20">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {Array.from({ length: maxConcurrency }, (_, index) => index + 1).map(
+                (value) => (
+                  <SelectItem key={value} value={String(value)}>
+                    {value}
+                  </SelectItem>
+                ),
+              )}
+            </SelectContent>
+          </Select>
         </div>
         <Button size="sm" onClick={openCreate}>
           <Plus />
@@ -826,7 +888,42 @@ export function CampaignsPage() {
                   }
                 />
               </div>
+              <div className="grid gap-2">
+                <Label htmlFor="batch-size">批量大小（0=关闭）</Label>
+                <Input
+                  id="batch-size"
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={form.batch_size}
+                  onChange={(event) =>
+                    setForm({
+                      ...form,
+                      batch_size: Number(event.target.value) || 0,
+                    })
+                  }
+                />
+              </div>
+              <div className="grid gap-2">
+                <Label htmlFor="batch-interval">批次间隔（秒）</Label>
+                <Input
+                  id="batch-interval"
+                  type="number"
+                  min={0}
+                  max={3600}
+                  value={form.batch_interval}
+                  onChange={(event) =>
+                    setForm({
+                      ...form,
+                      batch_interval: Number(event.target.value) || 0,
+                    })
+                  }
+                />
+              </div>
             </div>
+            <p className="text-xs text-muted-foreground">
+              每累计 N 封暂停 M 秒，0 表示不做批次暂停；提高「发送并发」会同时使用多个发件账号。
+            </p>
 
             <div className="flex items-center gap-2">
               <Button

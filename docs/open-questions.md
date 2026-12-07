@@ -16,7 +16,7 @@
 | Q6 | HTML 纯文本降级 | 自动用 `templates::html_to_text` 生成；模板仍只存 HTML | `src/templates.rs` |
 | Q7 | 收件人导入/去重 | 文本/CSV/Excel（自动找邮箱列）、分组与复制、大小写归一；N 固定 30 天 | `src/recipients.rs` + `excel.rs` |
 | Q9 | 暂停/终止语义 | 暂停不打断已取出的 job；终止把剩余 `queued → aborted`，不可恢复 | `scheduler.rs` + `api.rs` |
-| Q11 | 并发模型 | 全局单 worker，任务串行 | `scheduler.rs` |
+| Q11 | 并发模型 | 多 worker（默认 4，可调 1–20）+ 账号租约 + job 原子领取 | `scheduler.rs` |
 | Q13 | 变量校验 | 白名单 `email/name/sender_name/date`，其他变量保存时拒绝 | `templates::validate` |
 | Q10 | IMAP 核对 | 自动 + 手动 Sent 核对、中英文退信扫描已实现 | `src/imap_check.rs` + `verifier.rs` |
 | Q12 | 关闭窗口后继续发信 | 关闭 = 隐藏到托盘，worker 继续；托盘「退出」结束进程 | `src/lib.rs` |
@@ -69,9 +69,9 @@
 
 ### Q11. 多任务并发模型
 
-- 同一时刻允许多少个 campaign？单 worker 串行最简单，也最不容易触发限流。
-- 建议：全局单 worker；任务排队。
-- 状态：已实现全局单 worker。
+- 同一时刻允许多少个 campaign？多个 worker 并发时，同一发件账号仍只能有一个在途请求。
+- 建议：默认 4 个 worker，可在「群发任务」页顶部调整 1–20；任务按账号配额轮转。
+- 状态：已实现多 worker + 进程内 sender 租约 + `claim_next_job` 事务领取；改动并发 5 秒内生效。
 
 ### Q12. 关闭窗口后是否继续发信？
 

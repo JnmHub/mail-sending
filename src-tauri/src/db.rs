@@ -1343,6 +1343,42 @@ impl Db {
         Ok(row)
     }
 
+    pub fn claim_next_job(&self, campaign_id: i64, at: f64) -> anyhow::Result<Option<JobDto>> {
+        let mut conn = self.open()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row(
+                "SELECT j.id, j.campaign_id, j.sender_id, COALESCE(s.email, ''), j.to_email,
+                        j.subject, j.body, j.from_name, j.format, j.status, j.attempts,
+                        j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id, j.imap_verified,
+                        j.coupon_rule_id, j.coupon_type, j.coupon_value, j.coupon_validity_days,
+                        j.coupon_group_id, j.coupon_expires_in_days, j.coupon_code, j.coupon_status,
+                        j.coupon_error,
+                        j.coupon_expires_at, j.coupon_attempts, j.external_user_id
+                 FROM jobs j LEFT JOIN senders s ON s.id = j.sender_id
+                 WHERE j.campaign_id = ?1 AND j.status = 'queued' AND j.scheduled_at <= ?2
+                 ORDER BY j.scheduled_at, j.id LIMIT 1",
+                params![campaign_id, at],
+                job_from_row,
+            )
+            .optional()?;
+        let Some(mut job) = row else {
+            tx.rollback()?;
+            return Ok(None);
+        };
+        let changed = tx.execute(
+            "UPDATE jobs SET status = 'sending' WHERE id = ?1 AND status = 'queued'",
+            [job.id],
+        )?;
+        if changed == 0 {
+            tx.rollback()?;
+            return Ok(None);
+        }
+        tx.commit()?;
+        job.status = "sending".to_string();
+        Ok(Some(job))
+    }
+
     pub fn set_job_sending(&self, job_id: i64, sender_id: i64) -> anyhow::Result<()> {
         let conn = self.open()?;
         conn.execute(
