@@ -113,6 +113,8 @@ pub struct CampaignAttachment {
     pub filename: String,
     pub mime: String,
     pub size: i64,
+    pub inline: bool,
+    pub cid: String,
     #[serde(skip)]
     pub path: String,
 }
@@ -123,6 +125,8 @@ pub struct NewCampaignAttachment {
     pub filename: String,
     pub mime: String,
     pub size: i64,
+    pub inline: bool,
+    pub cid: String,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -411,6 +415,11 @@ impl Db {
         if version < 9 {
             conn.execute_batch(include_str!("../migrations/009_campaign_attachments.sql"))?;
             conn.execute_batch("PRAGMA user_version = 9;")?;
+            version = 9;
+        }
+        if version < 10 {
+            conn.execute_batch(include_str!("../migrations/010_inline_images.sql"))?;
+            conn.execute_batch("PRAGMA user_version = 10;")?;
         }
         drop(conn);
         // 上次进程中断时 status=sending 的 job 结果未知，按 §17.4 退回队列（Q5）。
@@ -1269,8 +1278,8 @@ impl Db {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO campaign_attachments
-                 (campaign_id, path, filename, mime, size, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 (campaign_id, path, filename, mime, size, inline, cid, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             let now = now();
             for item in attachments {
@@ -1280,6 +1289,8 @@ impl Db {
                     item.filename,
                     item.mime,
                     item.size,
+                    item.inline as i64,
+                    item.cid,
                     now
                 ])?;
             }
@@ -1291,7 +1302,7 @@ impl Db {
     pub fn campaign_attachments(&self, campaign_id: i64) -> anyhow::Result<Vec<CampaignAttachment>> {
         let conn = self.open()?;
         let mut stmt = conn.prepare(
-            "SELECT id, filename, mime, size, path
+            "SELECT id, filename, mime, size, inline, cid, path
              FROM campaign_attachments WHERE campaign_id = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map([campaign_id], |row| {
@@ -1300,7 +1311,9 @@ impl Db {
                 filename: row.get(1)?,
                 mime: row.get(2)?,
                 size: row.get(3)?,
-                path: row.get(4)?,
+                inline: row.get::<_, i64>(4)? != 0,
+                cid: row.get(5)?,
+                path: row.get(6)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)

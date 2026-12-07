@@ -4,6 +4,8 @@ import {
   ChevronRight,
   CircleAlert,
   CirclePlay,
+  Copy,
+  ImagePlus,
   LoaderCircle,
   MoreHorizontal,
   Paperclip,
@@ -109,7 +111,9 @@ export function CampaignsPage() {
   const [error, setError] = useState<string | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
   const [uploadingAttachments, setUploadingAttachments] = useState(false)
+  const [uploadingImages, setUploadingImages] = useState(false)
   const attachmentInputRef = useRef<HTMLInputElement | null>(null)
+  const imageInputRef = useRef<HTMLInputElement | null>(null)
   const [form, setForm] = useState({
     name: "",
     template_id: 0,
@@ -120,6 +124,7 @@ export function CampaignsPage() {
     batch_interval: 45,
     coupon_enabled: true,
     attachments: [] as UploadedAttachment[],
+    inlineImages: [] as UploadedAttachment[],
     selected: [] as number[],
   })
   const [estimate, setEstimate] = useState<Estimate | null>(null)
@@ -207,6 +212,7 @@ export function CampaignsPage() {
       batch_interval: 45,
       coupon_enabled: true,
       attachments: [],
+      inlineImages: [],
       selected: usableSenders.map((sender) => sender.id),
     })
     setEstimate(null)
@@ -232,6 +238,11 @@ export function CampaignsPage() {
   }
 
   async function handleCreate() {
+    const selectedTemplate = templates.find((item) => item.id === form.template_id)
+    if (form.inlineImages.length > 0 && selectedTemplate?.format !== "html") {
+      setFormError("正文内嵌图片只能用于 HTML 模板，请先选择 HTML 模板")
+      return
+    }
     setCreating(true)
     setFormError(null)
     try {
@@ -246,6 +257,10 @@ export function CampaignsPage() {
         batch_size: form.batch_size,
         batch_interval: form.batch_interval,
         attachments: form.attachments.map((item) => item.path),
+        inline_images: form.inlineImages.map((item) => ({
+          path: item.path,
+          cid: item.cid,
+        })),
       })
       setEstimate(result.estimate)
       toast.success("任务已创建", {
@@ -531,6 +546,62 @@ export function CampaignsPage() {
     }
   }
 
+  async function handleInlineImages(files: FileList | null) {
+    if (!files || files.length === 0) return
+    const slots = 5 - form.inlineImages.length
+    if (slots <= 0) {
+      toast.error("最多添加 5 张正文图片")
+      return
+    }
+    const existing = [...form.attachments, ...form.inlineImages].reduce(
+      (sum, item) => sum + item.size,
+      0,
+    )
+    let total = existing
+    const uploaded: UploadedAttachment[] = []
+    setUploadingImages(true)
+    try {
+      for (const file of Array.from(files).slice(0, slots)) {
+        if (file.size > 10 * 1024 * 1024) {
+          toast.error(`「${file.name}」超过 10 MB，已跳过`)
+          continue
+        }
+        if (total + file.size > 15 * 1024 * 1024) {
+          toast.error("附件和图片总大小不能超过 15 MB，已跳过剩余文件")
+          break
+        }
+        const data = await fileToBase64(file)
+        const result = await api.uploadAttachment(file.name, data, true)
+        uploaded.push(result)
+        total += file.size
+      }
+      if (uploaded.length > 0) {
+        setForm((current) => ({
+          ...current,
+          inlineImages: [...current.inlineImages, ...uploaded],
+        }))
+        toast.success(`已添加 ${uploaded.length} 张正文图片`)
+      }
+    } catch (err) {
+      toast.error("上传正文图片失败", {
+        description: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setUploadingImages(false)
+      if (imageInputRef.current) imageInputRef.current.value = ""
+    }
+  }
+
+  async function copyImageSnippet(cid: string) {
+    const snippet = `<img src="cid:${cid}" style="max-width:100%" />`
+    try {
+      await navigator.clipboard.writeText(snippet)
+      toast.success("已复制图片片段", { description: snippet })
+    } catch {
+      toast.error("复制失败", { description: snippet })
+    }
+  }
+
   const selectedCount = form.selected.length
 
   return (
@@ -683,7 +754,7 @@ export function CampaignsPage() {
                           <div className="flex flex-col gap-0.5">
                             <span className="font-medium">{campaign.name}</span>
                             <span className="text-xs text-muted-foreground">
-                              分组 {groups.find((group) => group.id === campaign.group_id)?.name ?? "全部"} · 模板 #{campaign.template_id} · {campaign.sender_ids.length} 个账号 · 单账号 {campaign.per_sender_cap} 封{campaign.coupon_enabled ? " · 发券" : ""}{campaign.attachments.length > 0 ? ` · 附件 ${campaign.attachments.length}` : ""}
+                              分组 {groups.find((group) => group.id === campaign.group_id)?.name ?? "全部"} · 模板 #{campaign.template_id} · {campaign.sender_ids.length} 个账号 · 单账号 {campaign.per_sender_cap} 封{campaign.coupon_enabled ? " · 发券" : ""}{campaign.attachments.some((item) => !item.inline) ? ` · 附件 ${campaign.attachments.filter((item) => !item.inline).length}` : ""}{campaign.attachments.some((item) => item.inline) ? ` · 正文图 ${campaign.attachments.filter((item) => item.inline).length}` : ""}
                             </span>
                           </div>
                         </TableCell>
@@ -863,6 +934,81 @@ export function CampaignsPage() {
                 </span>
               </span>
             </label>
+
+            <div className="grid gap-2">
+              <div className="flex items-center justify-between">
+                <Label>正文图片（{form.inlineImages.length}/5）</Label>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={uploadingImages || form.inlineImages.length >= 5}
+                  onClick={() => imageInputRef.current?.click()}
+                >
+                  {uploadingImages ? (
+                    <LoaderCircle className="animate-spin" />
+                  ) : (
+                    <ImagePlus />
+                  )}
+                  添加正文图片
+                </Button>
+              </div>
+              <input
+                ref={imageInputRef}
+                type="file"
+                multiple
+                accept="image/*"
+                className="hidden"
+                onChange={(event) => void handleInlineImages(event.target.files)}
+              />
+              {form.inlineImages.length > 0 ? (
+                <div className="grid gap-1 rounded-lg border p-2">
+                  {form.inlineImages.map((image) => (
+                    <div
+                      key={image.path}
+                      className="flex items-center gap-2 rounded-md px-2 py-1 text-sm"
+                    >
+                      <ImagePlus className="size-3.5 text-muted-foreground" />
+                      <span className="min-w-0 flex-1 truncate">
+                        {image.filename}
+                        <code className="ml-2 rounded bg-muted px-1 text-xs text-muted-foreground">
+                          {image.cid}
+                        </code>
+                      </span>
+                      <span className="text-xs text-muted-foreground tabular-nums">
+                        {formatBytes(image.size)}
+                      </span>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => void copyImageSnippet(image.cid)}
+                      >
+                        <Copy />
+                        片段
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={`移除 ${image.filename}`}
+                        onClick={() =>
+                          setForm((current) => ({
+                            ...current,
+                            inlineImages: current.inlineImages.filter(
+                              (item) => item.path !== image.path,
+                            ),
+                          }))
+                        }
+                      >
+                        <X />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  只支持 HTML 模板。上传后点「片段」复制 <code>{"<img src=\"cid:...\">"}</code>，粘贴到正文即可内嵌显示。
+                </p>
+              )}
+            </div>
 
             <div className="grid gap-2">
               <div className="flex items-center justify-between">

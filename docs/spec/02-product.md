@@ -319,18 +319,24 @@ CREATE TABLE campaign_attachments (
   filename    TEXT    NOT NULL,
   mime        TEXT    NOT NULL DEFAULT 'application/octet-stream',
   size        INTEGER NOT NULL DEFAULT 0,
+  inline      INTEGER NOT NULL DEFAULT 0,   -- 1 = 正文内嵌图片
+  cid         TEXT    NOT NULL DEFAULT '',  -- Content-ID，如 poster-1a2b3c4d
   created_at  REAL    NOT NULL
 );
 ```
 
 - **先上传后建任务**：前端把文件 base64 上传到本地 API，文件落到
   `%APPDATA%\mail-sending\attachments\<uuid>\<原文件名>`；创建任务时只传返回的路径。
-- **安全限制**：只能引用上传目录内的文件；禁止 `.exe/.bat/.js/.ps1/.msi/.dll` 等可执行/脚本类型。
-- **大小限制**：单文件 ≤10 MB、总计 ≤15 MB、最多 5 个附件。
-- **发送**：scheduler 读取任务附件字节，SMTP 构造 `multipart/mixed`：
+- **安全限制**：只能引用上传目录内的文件；禁止 `.exe/.bat/.js/.ps1/.msi/.dll/.svg/.html` 等类型。
+- **大小限制**：单文件 ≤10 MB、总计 ≤15 MB、最多 5 个附件 + 5 张正文图片。
+- **普通附件**：scheduler 读取任务附件字节，SMTP 构造 `multipart/mixed`：
   HTML 时内层 `multipart/alternative`，附件用 `Content-Disposition: attachment`。
+- **正文内嵌图片**：`inline=1` 且带 `cid`。HTML 模板用
+  `<img src="cid:poster-1a2b3c4d">` 引用；SMTP 构造 `multipart/related`，
+  图片带 `Content-ID: <cid>` 和 `Content-Disposition: inline`。
+  内嵌图片要求任务选择 HTML 模板；正文纯文本时不能使用。
 - **不可变**：附件在任务创建时固定；发送中修改文件内容会影响后续邮件，建议任务开始后不要动文件。
-- **失败**：附件文件丢失/读取失败时该 job 直接 `failed`，不会发送缺附件的邮件。
+- **失败**：附件/图片文件丢失或读取失败时该 job 直接 `failed`，不会发送缺附件的邮件。
 
 
 ---
@@ -363,6 +369,7 @@ CREATE TABLE campaign_attachments (
 | R20 | **并发不改变 R1–R17；提高并发只允许不同账号同时发** | 用并发突破限流 |
 | R21 | **附件只能来自上传目录，且受类型/大小限制** | 任意文件读取或超限退信 |
 | R22 | **附件读取失败时不得发送缺附件的邮件** | 客户收到不完整附件 |
+| R23 | **正文内嵌图片必须使用 HTML 模板和 CID 引用** | 图片不显示或退化为附件 |
 
 ### 15.1 配额的两个层级
 
@@ -871,11 +878,12 @@ Content-Type: application/json
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `POST` | `/attachments/upload` | `{filename, data(base64)}`，保存到数据目录并返回 `{path, filename, mime, size}` |
-| `POST` | `/campaigns` | 可选 `attachments: [上传返回的 path]`；最多 5 个、单文件 10 MB、总计 15 MB |
+| `POST` | `/attachments/upload` | `{filename, data(base64), inline?}`；`inline=true` 返回 `cid` |
+| `POST` | `/campaigns` | 可选 `attachments: [path]` 和 `inline_images: [{path, cid}]`；最多各 5 个、单文件 10 MB、总计 15 MB |
 
 - 禁止可执行/脚本扩展名；只允许引用 `attachments/` 下的文件。
-- 附件随每封邮件发送；正文图片仍建议使用 HTTPS 外链，附件更容易触发垃圾邮件过滤。
+- 普通附件随每封邮件发送；`inline_images` 要求 HTML 模板，正文用 `<img src="cid:...">` 引用。
+- 正文图片仍建议使用 HTTPS 外链，附件/内嵌图片更容易触发垃圾邮件过滤。
 
 ---
 
@@ -944,6 +952,7 @@ Content-Type: application/json
   同账号间隔：[3] 秒
   批量大小：[5]（0=关闭）  批次间隔：[45] 秒
   附件：[添加附件] 最多 5 个，单文件 10 MB，总计 15 MB
+  正文图片：[添加正文图片] 仅 HTML 模板；点「片段」复制 <img src="cid:...">
 
 步骤 3/4 · 选模板
   [TokenAV 福利更新]  From: TokenAV 团队

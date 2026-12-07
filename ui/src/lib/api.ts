@@ -167,6 +167,8 @@ export interface CampaignAttachment {
   filename: string
   mime: string
   size: number
+  inline: boolean
+  cid: string
 }
 
 export interface UploadedAttachment {
@@ -174,6 +176,8 @@ export interface UploadedAttachment {
   filename: string
   mime: string
   size: number
+  inline: boolean
+  cid: string
 }
 
 export interface Campaign {
@@ -285,6 +289,7 @@ export interface CampaignInput {
   group_id: number
   coupon_enabled?: boolean
   attachments?: string[]
+  inline_images?: { path: string; cid: string }[]
   per_sender_cap: number
   gap_seconds: number
   batch_size: number
@@ -578,10 +583,10 @@ export const api = {
       "/settings/scheduler",
       { method: "PUT", body: JSON.stringify({ concurrency }) },
     ),
-  uploadAttachment: (filename: string, data: string) =>
+  uploadAttachment: (filename: string, data: string, inline = false) =>
     request<UploadedAttachment>("/attachments/upload", {
       method: "POST",
-      body: JSON.stringify({ filename, data }),
+      body: JSON.stringify({ filename, data, inline }),
     }),
   checkCampaignSent: (id: number) =>
     request<CheckSentResult>(`/campaigns/${id}/check-sent`, { method: "POST" }),

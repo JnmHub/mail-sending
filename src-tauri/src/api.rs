@@ -512,8 +512,10 @@ async fn test_send(
             html: html.clone(),
         };
         let token_for_send = token.clone();
-        let outcome = tokio::task::spawn_blocking(move || smtp::send(&outgoing, &[], &token_for_send))
-            .await
+        let outcome = tokio::task::spawn_blocking(move || {
+            smtp::send(&outgoing, &[], &[], &token_for_send)
+        })
+        .await
             .map_err(|err| {
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1073,6 +1075,8 @@ struct CampaignBody {
     coupon_enabled: Option<bool>,
     #[serde(default)]
     attachments: Vec<String>,
+    #[serde(default)]
+    inline_images: Vec<InlineImageInput>,
 }
 
 fn validate_campaign_input(
@@ -1137,6 +1141,31 @@ async fn create_campaign(
     let (per_sender_cap, gap_seconds, batch_size, batch_interval) =
         validate_campaign_input(&state, &body)?;
     let attachments = prepare_campaign_attachments(&state, &body.attachments)?;
+    let inline_images = prepare_inline_images(&state, &body.inline_images)?;
+    if !inline_images.is_empty() {
+        let template = state
+            .db
+            .template(body.template_id)
+            .map_err(ApiError::db)?
+            .ok_or_else(|| ApiError::bad("invalid_template", "模板不存在"))?;
+        if template.format != "html" {
+            return Err(ApiError::bad(
+                "inline_image_needs_html",
+                "正文内嵌图片只能用于 HTML 模板",
+            ));
+        }
+    }
+    let total: u64 = attachments
+        .iter()
+        .chain(inline_images.iter())
+        .map(|item| item.size as u64)
+        .sum();
+    if total > MAX_ATTACHMENT_TOTAL_BYTES {
+        return Err(ApiError::bad(
+            "attachment_total_too_large",
+            "附件和正文图片总大小不能超过 15 MB",
+        ));
+    }
     let id = state
         .db
         .create_campaign(
@@ -1151,9 +1180,11 @@ async fn create_campaign(
             body.coupon_enabled.unwrap_or(true),
         )
         .map_err(ApiError::db)?;
+    let mut all_attachments = attachments;
+    all_attachments.extend(inline_images);
     state
         .db
-        .replace_campaign_attachments(id, &attachments)
+        .replace_campaign_attachments(id, &all_attachments)
         .map_err(ApiError::db)?;
     let campaign = state
         .db
@@ -2134,9 +2165,9 @@ const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_ATTACHMENT_TOTAL_BYTES: u64 = 15 * 1024 * 1024;
 const MAX_ATTACHMENTS: usize = 5;
 
-const BLOCKED_ATTACHMENT_EXTENSIONS: [&str; 17] = [
+const BLOCKED_ATTACHMENT_EXTENSIONS: [&str; 20] = [
     "exe", "bat", "cmd", "com", "scr", "pif", "msi", "js", "jse", "vbs", "vbe", "ps1",
-    "jar", "dll", "lnk", "hta", "reg",
+    "jar", "dll", "lnk", "hta", "reg", "svg", "html", "htm",
 ];
 
 fn attachment_mime(filename: &str) -> &'static str {
@@ -2209,10 +2240,28 @@ fn sanitize_attachment_name(raw: &str) -> Result<(String, &'static str), ApiErro
     Ok((safe.clone(), attachment_mime(&safe)))
 }
 
+fn inline_cid(filename: &str) -> String {
+    let stem = std::path::Path::new(filename)
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("image")
+        .to_ascii_lowercase();
+    let cleaned: String = stem
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect();
+    let cleaned = cleaned.trim_matches('-');
+    let prefix = if cleaned.is_empty() { "image" } else { cleaned };
+    let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    format!("{prefix}-{short}")
+}
+
 #[derive(Debug, Deserialize)]
 struct UploadAttachmentBody {
     filename: String,
     data: String,
+    #[serde(default)]
+    inline: bool,
 }
 
 async fn upload_attachment(
@@ -2237,6 +2286,17 @@ async fn upload_attachment(
         ));
     }
     let (filename, mime) = sanitize_attachment_name(&body.filename)?;
+    if body.inline && !mime.starts_with("image/") {
+        return Err(ApiError::bad(
+            "invalid_inline_image",
+            "正文图片必须是 png/jpg/gif/webp/bmp 等图片格式",
+        ));
+    }
+    let cid = if body.inline {
+        inline_cid(&filename)
+    } else {
+        String::new()
+    };
 
     let root = state.db.data_dir().join("attachments");
     let target_dir = root.join(uuid::Uuid::new_v4().simple().to_string());
@@ -2251,6 +2311,8 @@ async fn upload_attachment(
         "filename": filename,
         "mime": mime,
         "size": bytes.len(),
+        "inline": body.inline,
+        "cid": cid,
     })))
 }
 
@@ -2317,6 +2379,98 @@ fn prepare_campaign_attachments(
             filename,
             mime: mime.to_string(),
             size: size as i64,
+            inline: false,
+            cid: String::new(),
+        });
+    }
+    Ok(result)
+}
+
+#[derive(Debug, Deserialize)]
+struct InlineImageInput {
+    path: String,
+    cid: String,
+}
+
+fn prepare_inline_images(
+    state: &AppState,
+    images: &[InlineImageInput],
+) -> Result<Vec<NewCampaignAttachment>, ApiError> {
+    if images.len() > MAX_ATTACHMENTS {
+        return Err(ApiError::bad(
+            "too_many_inline_images",
+            format!("最多添加 {MAX_ATTACHMENTS} 张正文图片"),
+        ));
+    }
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = state.db.data_dir().join("attachments");
+    let root = std::fs::canonicalize(&root)
+        .map_err(|_| ApiError::bad("attachment_missing", "附件目录不存在，请重新上传"))?;
+    let mut result = Vec::new();
+    let mut seen_paths = Vec::new();
+    let mut seen_cids: Vec<String> = Vec::new();
+    let mut total = 0u64;
+    for image in images {
+        let canonical = std::fs::canonicalize(&image.path)
+            .map_err(|_| ApiError::bad("attachment_missing", "正文图片不存在，请重新上传"))?;
+        if !canonical.starts_with(&root) {
+            return Err(ApiError::bad(
+                "attachment_forbidden",
+                "只能使用通过上传接口保存的图片",
+            ));
+        }
+        if seen_paths.contains(&canonical) {
+            continue;
+        }
+        seen_paths.push(canonical.clone());
+        let metadata = std::fs::metadata(&canonical)
+            .map_err(|_| ApiError::bad("attachment_missing", "正文图片不存在"))?;
+        if !metadata.is_file() {
+            return Err(ApiError::bad("attachment_invalid", "正文图片必须是文件"));
+        }
+        let size = metadata.len();
+        if size > MAX_ATTACHMENT_BYTES {
+            return Err(ApiError::bad(
+                "attachment_too_large",
+                "单张正文图片不能超过 10 MB",
+            ));
+        }
+        total += size;
+        if total > MAX_ATTACHMENT_TOTAL_BYTES {
+            return Err(ApiError::bad(
+                "attachment_total_too_large",
+                "附件和正文图片总大小不能超过 15 MB",
+            ));
+        }
+        let filename = canonical
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("image")
+            .to_string();
+        let (filename, mime) = sanitize_attachment_name(&filename)?;
+        if !mime.starts_with("image/") {
+            return Err(ApiError::bad(
+                "invalid_inline_image",
+                "正文图片必须是 png/jpg/gif/webp/bmp 等图片格式",
+            ));
+        }
+        let cid = image.cid.trim().to_string();
+        if cid.is_empty() || cid.len() > 100 {
+            return Err(ApiError::bad("invalid_cid", "正文图片 CID 无效"));
+        }
+        if seen_cids.contains(&cid) {
+            return Err(ApiError::bad("duplicate_cid", "正文图片 CID 不能重复"));
+        }
+        seen_cids.push(cid.clone());
+        result.push(NewCampaignAttachment {
+            path: canonical.to_string_lossy().to_string(),
+            filename,
+            mime: mime.to_string(),
+            size: size as i64,
+            inline: true,
+            cid,
         });
     }
     Ok(result)

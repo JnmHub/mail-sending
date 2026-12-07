@@ -133,7 +133,7 @@
 | `PATCH/DELETE` | `/api/mailer/coupons/rules/{id}` | 修改 / 删除规则 |
 | `GET` | `/api/mailer/campaigns/{id}/jobs/{job_id}` | 单封邮件详情（含 body 与券信息） |
 | `PATCH` | `/api/mailer/campaigns/{id}/jobs/{job_id}` | 修改排队中邮件的主题/正文 |
-| `POST` | `/api/mailer/attachments/upload` | 上传附件到数据目录（base64，≤10 MB） |
+| `POST` | `/api/mailer/attachments/upload` | 上传附件/正文图片（base64，≤10 MB，inline 返回 CID） |
 | `GET/PUT` | `/api/mailer/settings/scheduler` | 读取/设置发送并发（1–20） |
 
 `test-send` 请求体：`{to, subject, text, html?, display_name?}`。`text` 始终必填；`html` 存在时
@@ -231,17 +231,17 @@
 
 ### 2.12 群发附件（v0.7）
 
-- **上传**：`POST /attachments/upload` 接收 `{filename, data(base64)}`，保存到
-  `<数据目录>/attachments/<uuid>/<原文件名>`；返回路径、MIME、大小。
-- **限制**：单文件 10 MB、总计 15 MB、最多 5 个；禁止 exe/bat/js/ps1/msi/dll 等扩展名。
+- **上传**：`POST /attachments/upload` 接收 `{filename, data(base64), inline?}`，保存到
+  `<数据目录>/attachments/<uuid>/<原文件名>`；返回路径、MIME、大小；`inline=true` 返回 CID。
+- **限制**：单文件 10 MB、总计 15 MB、最多各 5 个；禁止 exe/bat/js/ps1/msi/dll/svg/html 等扩展名。
 - **任务绑定**：创建任务时传上传返回的路径，后端校验路径必须在上传目录内，写入
-  `campaign_attachments`；任务列表/详情返回文件名、MIME、大小（不暴露本地路径）。
-- **发送**：scheduler 读取附件字节放入 `OutgoingAttachment`；`smtp.rs` 在有附件时构造
-  `multipart/mixed`，HTML 正文为内层 `multipart/alternative`，附件带
-  `Content-Disposition: attachment; filename=...`。
-- **失败**：附件缺失/读取失败 → 该 job `failed`，不会发送缺附件邮件。
-- **实测**：上传 108 B PNG → 创建任务返回 1 个附件；`.exe` 上传被 400 拒绝；
-  上传目录外路径创建任务被 400 拒绝；`cargo test` 44 passed（含附件 MIME 单测）。
+  `campaign_attachments`；`inline_images` 额外存 `cid`，任务列表/详情返回文件名、MIME、大小、CID。
+- **发送**：scheduler 读取附件字节；普通附件走 `multipart/mixed` + `Content-Disposition: attachment`；
+  正文图片走 `multipart/related` + `Content-ID: <cid>` + `Content-Disposition: inline`；
+  同时有附件时外层再包一层 `multipart/mixed`。
+- **失败**：附件/图片缺失或读取失败 → 该 job `failed`，不会发送缺附件邮件。
+- **实测**：上传 208 B PNG 作为正文图 → 创建任务返回 `cid=poster-…`；文字模板使用正文图被 400 拒绝；
+  `.exe`/目录外路径被拒；`cargo test` 45 passed（含附件/内嵌图片 MIME 单测）。
 
 ## 3. 关键流程
 
