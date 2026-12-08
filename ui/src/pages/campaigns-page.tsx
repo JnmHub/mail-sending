@@ -123,6 +123,7 @@ export function CampaignsPage() {
     batch_size: 5,
     batch_interval: 45,
     coupon_enabled: true,
+    ignore_dedupe: false,
     attachments: [] as UploadedAttachment[],
     inlineImages: [] as UploadedAttachment[],
     selected: [] as number[],
@@ -211,6 +212,7 @@ export function CampaignsPage() {
       batch_size: 5,
       batch_interval: 45,
       coupon_enabled: true,
+      ignore_dedupe: false,
       attachments: [],
       inlineImages: [],
       selected: usableSenders.map((sender) => sender.id),
@@ -228,6 +230,7 @@ export function CampaignsPage() {
         form.selected,
         form.per_sender_cap,
         form.group_id,
+        form.ignore_dedupe,
       )
       setEstimate(result.estimate)
     } catch (err) {
@@ -252,6 +255,7 @@ export function CampaignsPage() {
         sender_ids: form.selected,
         group_id: form.group_id,
         coupon_enabled: form.coupon_enabled,
+        ignore_dedupe: form.ignore_dedupe,
         per_sender_cap: form.per_sender_cap,
         gap_seconds: form.gap_seconds,
         batch_size: form.batch_size,
@@ -754,7 +758,7 @@ export function CampaignsPage() {
                           <div className="flex flex-col gap-0.5">
                             <span className="font-medium">{campaign.name}</span>
                             <span className="text-xs text-muted-foreground">
-                              分组 {groups.find((group) => group.id === campaign.group_id)?.name ?? "全部"} · 模板 #{campaign.template_id} · {campaign.sender_ids.length} 个账号 · 单账号 {campaign.per_sender_cap} 封{campaign.coupon_enabled ? " · 发券" : ""}{campaign.attachments.some((item) => !item.inline) ? ` · 附件 ${campaign.attachments.filter((item) => !item.inline).length}` : ""}{campaign.attachments.some((item) => item.inline) ? ` · 正文图 ${campaign.attachments.filter((item) => item.inline).length}` : ""}
+                              分组 {groups.find((group) => group.id === campaign.group_id)?.name ?? "全部"} · 模板 #{campaign.template_id} · {campaign.sender_ids.length} 个账号 · 单账号 {campaign.per_sender_cap} 封{campaign.coupon_enabled ? " · 发券" : ""}{campaign.ignore_dedupe ? " · 重发" : ""}{campaign.attachments.some((item) => !item.inline) ? ` · 附件 ${campaign.attachments.filter((item) => !item.inline).length}` : ""}{campaign.attachments.some((item) => item.inline) ? ` · 正文图 ${campaign.attachments.filter((item) => item.inline).length}` : ""}
                             </span>
                           </div>
                         </TableCell>
@@ -1199,6 +1203,23 @@ export function CampaignsPage() {
             <p className="text-xs text-muted-foreground">
               每累计 N 封暂停 M 秒，0 表示不做批次暂停；提高「发送并发」会同时使用多个发件账号。
             </p>
+
+            <label className="flex items-start gap-2 rounded-lg border border-amber-300/60 bg-amber-50/50 p-3">
+              <Checkbox
+                checked={form.ignore_dedupe}
+                onCheckedChange={(checked) =>
+                  setForm({ ...form, ignore_dedupe: checked === true })
+                }
+              />
+              <span className="space-y-1">
+                <span className="block text-sm font-medium">
+                  忽略 30 天去重（允许重发最近发过的收件人）
+                </span>
+                <span className="block text-xs text-muted-foreground">
+                  会把已发送、失败且当前不在队列中的收件人重新加入；退订、退信仍会被排除。
+                </span>
+              </span>
+            </label>
 
             <div className="flex items-center gap-2">
               <Button

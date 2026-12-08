@@ -90,6 +90,7 @@
 | 33 | 附件安全限制 | 类型/大小/路径限制 | [x] .exe 上传 400；上传目录外路径 400 |
 | 34 | 正文内嵌图片 | HTML + CID，邮件内直接显示 | [x] 上传 PNG 返回 cid；MIME 单测 `multipart/related` |
 | 35 | 内嵌图片约束 | 只能用于 HTML 模板 | [x] 文本模板 + inline_images 返回 400 |
+| 36 | 30 天内重发 | 任务级忽略去重 | [x] 已发送收件人在 `ignore_dedupe=1` 时重新入队；默认仍排除 |
 
 ## D. 业务不变量测试（对应 §15 R1–R11）
 
@@ -103,7 +104,7 @@
 | R6 同账号间隔 | 两次发送间隔 ≥ `gap_seconds` | [x] 选号检查 `last_sent_at` + worker 睡眠；未做双封计时 |
 | R7 554 冷却 24h | 模拟 `554`，断言 `last_throttled_at` 与跳过逻辑 | 🟡 落库/选号/24h 恢复已实现，未触发真实 554 |
 | R8 invalid_grant 移除 | 模拟错误，断言 `dead` 且不再被选中 | [x] 实测 #1 → `dead`；发送前拦截 |
-| R9 N 天去重 | 刚发过的收件人不进入新队列 | [x] `eligible_recipients` 过滤 30 天 + 在队 job |
+| R9 N 天去重 | 刚发过的收件人不进入新队列；任务可忽略 | [x] `eligible_recipients` 默认过滤 30 天 + 在队 job；`ignore_dedupe=1` 单测包含 sent |
 | R10 refresh_token 回写 | 模拟轮换，断言数据库已更新 | [x] 单测覆盖 |
 | R11 跨日重置 | 伪造日期，断言 `sent_today = 0` | [x] `reset_daily` 单测 |
 | R12 外部客户幂等缓存 | 同 ID 重复同步不产生重复行；删除用户后同步应消失 | [x] `UNIQUE(source, external_id)` + 同步后按 `synced_at` 清理 |
@@ -124,7 +125,7 @@
 | 检查 | 命令 | 状态 |
 |---|---|---|
 | 前端类型检查 + 构建 | `cd ui && npm run build` | [x] 通过 |
-| `cargo test`（健壮性） | `cargo test` | [x] 45 passed（含附件/内嵌图片 MIME、并发领取/租约等） |
+| `cargo test`（健壮性） | `cargo test` | [x] 46 passed（含附件/内嵌图片 MIME、并发领取/租约、忽略去重） |
 | 无头 API | `MAILER_NO_WINDOW=1 cargo run` 后 `curl /api/mailer/health` | [x] 通过（端口 17395） |
 | 导入 50 个账号 | 前端「导入账号」或 POST `/senders/import` | [x] 新增 50、重复导入 50 条全部跳过 |
 | 单个账号换票 | POST `/senders/{id}/verify` | [x] 49/50 通过；#1 AADSTS70000 |
@@ -146,7 +147,7 @@
 | 554 真实触发 | 账号 2 当天第 5 封 | [x] `OutboundSpamException` → `throttled`，预检直接拒绝 |
 | 关闭到托盘 | 向窗口发 WM_CLOSE | [x] `IsWindowVisible=false`，进程与 API 继续 |
 | 自定义标题栏 | `decorations=false` + 前端 TitleBar | [x] 拖动区/最小化/最大化/关闭；`WS_THICKFRAME` 可缩放 |
-| NSIS 安装包 | `npm run desktop:build` | [x] 5.19 MiB，`target/release/bundle/nsis/` |
+| NSIS 安装包 | `npm run desktop:build` | [x] 5.18 MiB，`target/release/bundle/nsis/` |
 | 七个页面 | 浏览器实测 | [x] 账号/收件人/外部客户/模板/优惠券/群发/日志均可导航 |
 | sub2api 接口 | `PUT/GET /integrations/sub2api`、`/test`、`/sync` | [x] 保存配置、测试连接 total=120、同步 120 条 |
 | sub2api 筛选 | `GET /integrations/sub2api/customers` | [x] status+时间区间+min_score 返回 13 人，按评分降序 |
@@ -164,6 +165,7 @@
 | 附件拦截 | `.exe` / 目录外路径 | [x] 分别返回 `blocked_attachment` / `attachment_forbidden` |
 | 正文图片上传 | `POST /attachments/upload {inline:true}` | [x] 返回 `cid=poster-…`；非图片 inline 返回 400 |
 | 正文图片绑定 | `POST /campaigns {inline_images}` | [x] 返回 inline=true/cid；文本模板返回 `inline_image_needs_html` |
+| 忽略去重 | `eligible_recipients(30, group, true)` | [x] 已发送且最近发过的收件人被重新选中；默认模式为空 |
 | Tauri 窗口 | `cargo run` | [x] 1280×820，shadcn 界面渲染正常 |
 | 生产构建 | `npm run desktop:build -- --no-bundle` | [x] 嵌入 `ui/dist`，`custom-protocol` 生效 |
 
@@ -237,4 +239,6 @@
 | 2026-12-07 | 正文图片 MIME | 通过 | `inline_image_uses_related_multipart_and_cid` 断言 related + Content-ID |
 | 2026-12-07 | 正文图片 UI | 通过 | 浏览器模拟上传，显示文件名/CID/片段复制/移除 |
 | 2026-12-07 | 正文图片生产构建 | 通过 | `cargo test` 45 passed；`mail-sending_0.3.0_x64-setup.exe` 5.19 MiB |
+| 2026-12-08 | 忽略 30 天去重 | 通过 | `eligible_recipients(..., true)` 包含 sent 收件人；默认模式仍为空 |
+| 2026-12-08 | 重发生成构建 | 通过 | `cargo test` 46 passed；`mail-sending_0.3.0_x64-setup.exe` 5.18 MiB |
 

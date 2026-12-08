@@ -132,6 +132,7 @@ run/                本地凭据（gitignore，勿提交）
 - [x] 发送并发可调（1–20），账号租约避免同一账号并发，job 原子领取
 - [x] 任务附件：上传本地文件，单文件 10MB、总计 15MB，SMTP multipart/mixed
 - [x] 正文内嵌图片：HTML 模板 + CID，multipart/related，任务创建时绑定
+- [x] 任务级「忽略 30 天去重」，允许重发最近发过的收件人
 - [ ] 断点续跑人工确认
 - [ ] 代码签名 / 自动更新
 - [ ] 按 [验收清单](docs/acceptance.md) 完整验收

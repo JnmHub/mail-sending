@@ -1,7 +1,7 @@
 # 文档索引
 
-> 文档 v0.8 · 2026-12-07
-> 状态：**群发闭环 + sub2api 外部客户 / 优惠券 / 多 worker 并发 / 附件与正文内嵌图片已落地**。技术栈：Tauri v2 + axum + React/Vite/Tailwind/shadcn-ui（[ADR-0001](decisions/0001-rust-gui-stack.md)）。
+> 文档 v0.9 · 2026-12-08
+> 状态：**群发闭环 + sub2api 外部客户 / 优惠券 / 多 worker 并发 / 附件与正文内嵌图片 / 30 天内重发已落地**。技术栈：Tauri v2 + axum + React/Vite/Tailwind/shadcn-ui（[ADR-0001](decisions/0001-rust-gui-stack.md)）。
 
 ## 规范原文（权威）
 
@@ -16,7 +16,7 @@
 
 | 文档 | 用途 | 状态 |
 |---|---|---|
-| [architecture.md](architecture.md) | 模块边界、数据流、Rust 技术选型 | 已定稿（v0.8） |
+| [architecture.md](architecture.md) | 模块边界、数据流、Rust 技术选型 | 已定稿（v0.9） |
 | [decisions/0001-rust-gui-stack.md](decisions/0001-rust-gui-stack.md) | GUI / 前端 / 通道选型 | 已接受 |
 | [open-questions.md](open-questions.md) | 实现前必须先回答的问题 | 全部已定（Q4 不做加密） |
 | [acceptance.md](acceptance.md) | 可勾选的验收清单 | 群发闭环 + 外部客户 + 优惠券已验收 |

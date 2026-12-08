@@ -104,6 +104,7 @@ pub struct CampaignDto {
     pub finished_at: f64,
     pub group_id: i64,
     pub coupon_enabled: bool,
+    pub ignore_dedupe: bool,
     pub attachments: Vec<CampaignAttachment>,
 }
 
@@ -260,6 +261,7 @@ fn campaign_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CampaignDto> {
         finished_at: row.get(14)?,
         group_id: row.get(15)?,
         coupon_enabled: row.get::<_, i64>(16)? != 0,
+        ignore_dedupe: row.get::<_, i64>(17)? != 0,
         attachments: Vec::new(),
     })
 }
@@ -420,6 +422,11 @@ impl Db {
         if version < 10 {
             conn.execute_batch(include_str!("../migrations/010_inline_images.sql"))?;
             conn.execute_batch("PRAGMA user_version = 10;")?;
+            version = 10;
+        }
+        if version < 11 {
+            conn.execute_batch(include_str!("../migrations/011_ignore_dedupe.sql"))?;
+            conn.execute_batch("PRAGMA user_version = 11;")?;
         }
         drop(conn);
         // 上次进程中断时 status=sending 的 job 结果未知，按 §17.4 退回队列（Q5）。
@@ -1203,12 +1210,13 @@ impl Db {
         batch_interval: f64,
         group_id: i64,
         coupon_enabled: bool,
+        ignore_dedupe: bool,
     ) -> anyhow::Result<i64> {
         let conn = self.open()?;
         conn.execute(
             "INSERT INTO campaigns
-             (name, template_id, sender_ids, per_sender_cap, gap_seconds, batch_size, batch_interval, status, created_at, group_id, coupon_enabled)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'draft', ?8, ?9, ?10)",
+             (name, template_id, sender_ids, per_sender_cap, gap_seconds, batch_size, batch_interval, status, created_at, group_id, coupon_enabled, ignore_dedupe)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'draft', ?8, ?9, ?10, ?11)",
             params![
                 name,
                 template_id,
@@ -1219,7 +1227,8 @@ impl Db {
                 batch_interval,
                 now(),
                 group_id,
-                coupon_enabled as i64
+                coupon_enabled as i64,
+                ignore_dedupe as i64
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -1230,7 +1239,7 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT id, name, template_id, sender_ids, per_sender_cap, gap_seconds,
                     batch_size, batch_interval, status, total, sent, failed,
-                    created_at, started_at, finished_at, group_id, coupon_enabled
+                    created_at, started_at, finished_at, group_id, coupon_enabled, ignore_dedupe
              FROM campaigns ORDER BY id DESC",
         )?;
         let rows = stmt.query_map([], campaign_from_row)?;
@@ -1247,7 +1256,7 @@ impl Db {
             .query_row(
                 "SELECT id, name, template_id, sender_ids, per_sender_cap, gap_seconds,
                         batch_size, batch_interval, status, total, sent, failed,
-                        created_at, started_at, finished_at, group_id, coupon_enabled
+                        created_at, started_at, finished_at, group_id, coupon_enabled, ignore_dedupe
                  FROM campaigns WHERE id = ?1",
                 [id],
                 campaign_from_row,
@@ -1819,7 +1828,7 @@ impl Db {
             .query_row(
                 "SELECT id, name, template_id, sender_ids, per_sender_cap, gap_seconds,
                         batch_size, batch_interval, status, total, sent, failed,
-                        created_at, started_at, finished_at, group_id, coupon_enabled
+                        created_at, started_at, finished_at, group_id, coupon_enabled, ignore_dedupe
                  FROM campaigns WHERE status = 'running'
                  ORDER BY started_at, id LIMIT 1",
                 [],
@@ -1844,15 +1853,26 @@ impl Db {
         &self,
         dedupe_days: i64,
         group_id: i64,
+        include_sent: bool,
     ) -> anyhow::Result<Vec<RecipientDto>> {
         let conn = self.open()?;
         let cutoff = now() - dedupe_days as f64 * 86_400.0;
-        let mut stmt = conn.prepare(
+        let state_clause = if include_sent {
+            "r.state IN ('pending', 'failed', 'sent')"
+        } else {
+            "r.state IN ('pending', 'failed')"
+        };
+        let dedupe_clause = if include_sent {
+            "1 = 1"
+        } else {
+            "(r.last_sent_at = 0 OR r.last_sent_at < ?1)"
+        };
+        let sql = format!(
             "SELECT r.id, r.email, r.name, r.tags, r.state, r.last_sent_at,
                     r.send_count, r.last_error, r.created_at
              FROM recipients r
-             WHERE r.state IN ('pending', 'failed')
-               AND (r.last_sent_at = 0 OR r.last_sent_at < ?1)
+             WHERE {state_clause}
+               AND {dedupe_clause}
                AND (?2 = 0 OR EXISTS (
                    SELECT 1 FROM recipient_group_members gm
                    WHERE gm.recipient_id = r.id AND gm.group_id = ?2
@@ -1861,8 +1881,9 @@ impl Db {
                    SELECT 1 FROM jobs j
                    WHERE j.recipient_id = r.id AND j.status IN ('queued', 'sending')
                )
-             ORDER BY r.id",
-        )?;
+             ORDER BY r.id"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![cutoff, group_id], |row| {
             Ok(RecipientDto {
                 id: row.get(0)?,
@@ -2213,6 +2234,32 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn ignore_dedupe_includes_recent_sent_recipients() {
+        let (_dir, db) = temp_db();
+        let conn = db.open().unwrap();
+        seed_parents(&conn);
+        conn.execute(
+            "INSERT INTO recipient_groups (name, created_at) VALUES ('g', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO recipient_group_members (group_id, recipient_id) VALUES (1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE recipients SET state = 'sent', last_sent_at = ?1 WHERE id = 1",
+            [now()],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(db.eligible_recipients(30, 1, false).unwrap().is_empty());
+        assert_eq!(db.eligible_recipients(30, 1, true).unwrap().len(), 1);
     }
 
     #[test]

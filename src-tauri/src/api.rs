@@ -1073,6 +1073,7 @@ struct CampaignBody {
     batch_size: Option<i64>,
     batch_interval: Option<f64>,
     coupon_enabled: Option<bool>,
+    ignore_dedupe: Option<bool>,
     #[serde(default)]
     attachments: Vec<String>,
     #[serde(default)]
@@ -1178,6 +1179,7 @@ async fn create_campaign(
             batch_interval,
             body.group_id,
             body.coupon_enabled.unwrap_or(true),
+            body.ignore_dedupe.unwrap_or(false),
         )
         .map_err(ApiError::db)?;
     let mut all_attachments = attachments;
@@ -1193,7 +1195,7 @@ async fn create_campaign(
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "任务不存在"))?;
     let recipient_count = state
         .db
-        .eligible_recipients(30, body.group_id)
+        .eligible_recipients(30, body.group_id, body.ignore_dedupe.unwrap_or(false))
         .map_err(ApiError::db)?
         .len() as i64;
     let estimate = campaigns::estimate(&state.db, &body.sender_ids, per_sender_cap, recipient_count)
@@ -1208,6 +1210,8 @@ struct EstimateBody {
     group_id: i64,
     per_sender_cap: Option<i64>,
     recipient_count: Option<i64>,
+    #[serde(default)]
+    ignore_dedupe: Option<bool>,
 }
 
 async fn estimate_campaign(
@@ -1225,7 +1229,7 @@ async fn estimate_campaign(
         Some(count) => count,
         None => state
             .db
-            .eligible_recipients(30, body.group_id)
+            .eligible_recipients(30, body.group_id, body.ignore_dedupe.unwrap_or(false))
             .map_err(ApiError::db)?
             .len() as i64,
     };

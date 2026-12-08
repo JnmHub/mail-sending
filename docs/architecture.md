@@ -32,7 +32,7 @@
 |---|---|---|---|
 | 配置/路径 | `config.rs` | ✅ | 数据目录、端口、凭据解析顺序 |
 | 凭据解析 | `credentials.rs` | ✅ | 4 字段校验、逐行报告 |
-| 持久化 | `db.rs` + `migrations/` | ✅ | schema v8、WAL、`CHECK`、跨日重置 |
+| 持久化 | `db.rs` + `migrations/` | ✅ | schema v11、WAL、`CHECK`、跨日重置 |
 | 外部客户 | `sub2api.rs` | ✅ | 管理员 API Key、分页拉取、活跃评分、时间筛选 |
 | 优惠券 | `coupons.rs` | ✅ | 规则匹配、自动文案、发信前创建兑换码 |
 | 换票 + 缓存 | `oauth.rs` + `tokens.rs` | ✅ | `consumers` 端点、5 分钟提前量缓存 |
@@ -144,7 +144,8 @@
 - **队列一次生成全部收件人**：规范 §17.2 只生成「今天容量」内的 job，第二天再补；本实现一次性生成
   全部单收件人 job，`queued` 跨天保留，调度时按当天配额挑选。好处是暂停/重启/跨天逻辑简单，
   不变量不变（仍是一封一个收件人）。
-- **去重窗口固定 30 天**：`dedupe_days` 尚未做成任务参数（Q7）。
+- **去重窗口固定 30 天**：`dedupe_days` 尚未做成任务参数（Q7）；任务可勾选 `ignore_dedupe`
+  显式允许重发最近发过的收件人（退订/退信仍排除）。
 - **HTML 降级由 `html_to_text` 自动生成**：Q6 选择「自动转换」，模板只存一份 HTML。
 - **多 worker + 账号租约**：默认 4 个 worker（可调 1–20），同一发件账号用进程内租约保证同时只有一个在途请求；job 用 `BEGIN IMMEDIATE` 事务原子领取（Q11）。
 
@@ -180,7 +181,8 @@
 - Excel 导入：任意 sheet 前 30 行找「邮箱 / email / 邮件地址」表头，可选「姓名 / name / 用户名」列；
   找不到表头时选前 50 行里有效邮箱最多的列。实测 `主站用户7天活跃统计_*.xlsx` 读取 Sheet2 的 1177 个邮箱。
 - 导入目标必须是分组；老数据迁移时自动建立「默认分组」并放入已有收件人。
-- 群发任务新增 `group_id`，建队列时只取该分组的 `pending/failed` 且 30 天内未发送的收件人。
+- 群发任务新增 `group_id`，建队列时只取该分组的 `pending/failed` 且 30 天内未发送的收件人；
+  勾选「忽略 30 天去重」时额外包含 `sent` 收件人。
 
 ### 2.9 sub2api 外部客户（v0.4）
 
@@ -226,6 +228,8 @@
   `gap_seconds`、554 冷却约束（R4–R7）。
 - **批次间隔**：每封成功后读取 campaign 最新 `sent`；达到 `batch_size` 的倍数时该 worker
   等待 `batch_interval`。新建任务 UI 可直接调整批量大小/间隔，0 表示关闭批次暂停。
+- **重发**：`campaigns.ignore_dedupe=1` 时，`eligible_recipients` 额外包含 `state='sent'`
+  的收件人并跳过 30 天 `last_sent_at` 条件；退订/退信仍排除。UI 在新建任务中提供显式勾选和警告。
 - **实测**：`GET/PUT /settings/scheduler` 返回 4 → 8，日志出现「发送并发调整为 8」；
   单测覆盖 job 只被领取一次、同一 sender 租约互斥；`cargo test` 43 passed。
 

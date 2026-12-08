@@ -187,6 +187,7 @@ export interface Campaign {
   sender_ids: number[]
   group_id: number
   coupon_enabled: boolean
+  ignore_dedupe: boolean
   attachments: CampaignAttachment[]
   per_sender_cap: number
   gap_seconds: number
@@ -288,6 +289,7 @@ export interface CampaignInput {
   sender_ids: number[]
   group_id: number
   coupon_enabled?: boolean
+  ignore_dedupe?: boolean
   attachments?: string[]
   inline_images?: { path: string; cid: string }[]
   per_sender_cap: number
@@ -529,13 +531,19 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input),
     }),
-  estimateCampaign: (senderIds: number[], perSenderCap: number, groupId?: number) =>
+  estimateCampaign: (
+    senderIds: number[],
+    perSenderCap: number,
+    groupId?: number,
+    ignoreDedupe = false,
+  ) =>
     request<{ estimate: Estimate; recipient_count: number }>("/campaigns/estimate", {
       method: "POST",
       body: JSON.stringify({
         sender_ids: senderIds,
         per_sender_cap: perSenderCap,
         group_id: groupId,
+        ignore_dedupe: ignoreDedupe,
       }),
     }),
   startCampaign: (id: number) =>
