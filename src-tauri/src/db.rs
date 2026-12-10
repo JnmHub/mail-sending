@@ -1682,6 +1682,25 @@ impl Db {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn ops_insert_balance_event(
+        &self,
+        wallet_key: &str,
+        observed_at: f64,
+        date: &str,
+        kind: &str,
+        amount: f64,
+        balance: f64,
+    ) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "INSERT INTO ops_balance_events (wallet_key, observed_at, date, kind, amount, balance)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![wallet_key, observed_at, date, kind, amount, balance],
+        )?;
+        Ok(())
+    }
+
     pub fn ops_insert_multiplier_event(
         &self,
         account_id: i64,

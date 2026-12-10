@@ -386,6 +386,25 @@ pub async fn sample(state: &AppState) -> Result<OpsSampleReport, String> {
             .db
             .ops_add_daily_wallet(wallet_key, &date, cost, topup, level, 1)
             .map_err(|err| err.to_string())?;
+        if cost > 0.0 {
+            let _ = state.db.ops_insert_balance_event(
+                wallet_key,
+                snapshot.observed_at,
+                &date,
+                "consume",
+                cost,
+                snapshot.balance,
+            );
+        } else if topup > 0.0 {
+            let _ = state.db.ops_insert_balance_event(
+                wallet_key,
+                snapshot.observed_at,
+                &date,
+                "topup",
+                topup,
+                snapshot.balance,
+            );
+        }
     }
 
     let unknown_balances = accounts
