@@ -7,6 +7,7 @@ pub mod db;
 pub mod excel;
 pub mod imap_check;
 pub mod oauth;
+pub mod ops;
 pub mod recipients;
 pub mod scheduler;
 pub mod smtp;

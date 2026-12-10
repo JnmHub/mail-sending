@@ -1,4 +1,5 @@
 import {
+  Coins,
   Contact,
   LayoutTemplate,
   Mail,
@@ -27,6 +28,7 @@ export const NAV_ITEMS = [
   { key: "senders", title: "发件账号", icon: Users },
   { key: "recipients", title: "收件人", icon: Contact },
   { key: "customers", title: "外部客户", icon: UserRoundSearch },
+  { key: "ops", title: "利润", icon: Coins },
   { key: "templates", title: "发件模板", icon: LayoutTemplate },
   { key: "coupons", title: "优惠券", icon: TicketPercent },
   { key: "campaigns", title: "群发任务", icon: Send },

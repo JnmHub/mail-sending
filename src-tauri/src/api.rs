@@ -4,7 +4,7 @@ use crate::{
         self, CampaignDto, CampaignStats, Db, GroupDto, JobDetailDto, JobDto,
         NewCampaignAttachment, SenderDto, TemplateDto,
     },
-    excel, imap_check, oauth, recipients, scheduler,
+    excel, imap_check, oauth, ops, recipients, scheduler,
     smtp::{self, SendFailure, SendOutcome},
     sub2api::{self, CustomerFilter},
     templates,
@@ -19,7 +19,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
     },
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
     Json, Router,
 };
 use futures_util::Stream;
@@ -155,6 +155,18 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/mailer/attachments/upload", post(upload_attachment))
         .route(
+            "/api/mailer/ops/settings",
+            get(ops_settings).put(save_ops_settings),
+        )
+        .route("/api/mailer/ops/sample", post(sample_ops))
+        .route("/api/mailer/ops/report", get(ops_report))
+        .route("/api/mailer/ops/wallets/merge", post(merge_ops_wallets))
+        .route("/api/mailer/ops/wallets/split", post(split_ops_wallet))
+        .route(
+            "/api/mailer/ops/manual-cost",
+            put(set_manual_cost).delete(delete_manual_cost),
+        )
+        .route(
             "/api/mailer/campaigns/{id}/check-sent",
             post(check_campaign_sent),
         )
@@ -191,6 +203,7 @@ pub fn router(state: AppState) -> Router {
 pub async fn serve(listener: std::net::TcpListener, state: AppState) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::from_std(listener)?;
     scheduler::spawn(state.clone());
+    ops::spawn(state.clone());
     verifier::spawn(state.clone());
     axum::serve(listener, router(state)).await?;
     Ok(())
@@ -2165,8 +2178,219 @@ async fn save_scheduler_settings(
     })))
 }
 
-const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
-const MAX_ATTACHMENT_TOTAL_BYTES: u64 = 15 * 1024 * 1024;
+#[derive(Debug, Deserialize)]
+struct OpsSettingsBody {
+    sample_interval_minutes: i64,
+}
+
+async fn ops_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let interval = ops::sample_interval_minutes(&state);
+    let last_sample_at = state
+        .db
+        .meta_get("ops_last_sample_at")
+        .map_err(ApiError::db)?
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let last_attempt_at = state
+        .db
+        .meta_get("ops_last_attempt_at")
+        .map_err(ApiError::db)?
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let last_error = state
+        .db
+        .meta_get("ops_last_error")
+        .map_err(ApiError::db)?
+        .unwrap_or_default();
+    let last_report = state
+        .db
+        .meta_get("ops_last_sample_report")
+        .map_err(ApiError::db)?
+        .and_then(|value| serde_json::from_str::<Value>(&value).ok())
+        .unwrap_or(Value::Null);
+    let accounts = state.db.ops_accounts().map_err(ApiError::db)?;
+    let wallets = state.db.ops_wallets().map_err(ApiError::db)?;
+    let base_url = state
+        .db
+        .meta_get("sub2api_base_url")
+        .map_err(ApiError::db)?
+        .unwrap_or_default();
+    let key_set = !state
+        .db
+        .meta_get("sub2api_admin_key")
+        .map_err(ApiError::db)?
+        .unwrap_or_default()
+        .is_empty();
+    Ok(Json(json!({
+        "sample_interval_minutes": interval,
+        "last_sample_at": last_sample_at,
+        "last_attempt_at": last_attempt_at,
+        "last_error": last_error,
+        "last_report": last_report,
+        "accounts": accounts.len(),
+        "wallets": wallets.len(),
+        "configured": !base_url.is_empty() && key_set,
+    })))
+}
+
+async fn save_ops_settings(
+    State(state): State<AppState>,
+    Json(body): Json<OpsSettingsBody>,
+) -> Result<Json<Value>, ApiError> {
+    if !(1..=1440).contains(&body.sample_interval_minutes) {
+        return Err(ApiError::bad(
+            "invalid_interval",
+            "采样间隔必须在 1–1440 分钟",
+        ));
+    }
+    let interval = ops::set_sample_interval(&state, body.sample_interval_minutes)
+        .map_err(ApiError::db)?;
+    Ok(Json(json!({ "ok": true, "sample_interval_minutes": interval })))
+}
+
+async fn sample_ops(State(state): State<AppState>) -> Result<Json<ops::OpsSampleReport>, ApiError> {
+    ops::sample(&state)
+        .await
+        .map(Json)
+        .map_err(|err| ApiError::bad("ops_sample_failed", err))
+}
+
+#[derive(Debug, Deserialize)]
+struct OpsQuery {
+    from: Option<String>,
+    to: Option<String>,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    account_id: i64,
+    #[serde(default)]
+    include_unknown: bool,
+}
+
+fn valid_date(value: &str) -> bool {
+    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok()
+}
+
+async fn ops_report(
+    State(state): State<AppState>,
+    Query(query): Query<OpsQuery>,
+) -> Result<Json<ops::OpsReport>, ApiError> {
+    let today = ops::today_string();
+    let from = query.from.unwrap_or_else(|| today.clone());
+    let to = query.to.unwrap_or_else(|| today.clone());
+    if !valid_date(&from) || !valid_date(&to) {
+        return Err(ApiError::bad("invalid_date", "日期必须是 YYYY-MM-DD"));
+    }
+    if from > to {
+        return Err(ApiError::bad("invalid_date", "开始日期不能晚于结束日期"));
+    }
+    ops::report(
+        &state,
+        &from,
+        &to,
+        query.platform.trim(),
+        query.account_id,
+        query.include_unknown,
+    )
+    .map(Json)
+    .map_err(|err| ApiError::bad("ops_report_failed", err))
+}
+
+#[derive(Debug, Deserialize)]
+struct ManualCostBody {
+    account_id: i64,
+    date: String,
+    cost: f64,
+    #[serde(default)]
+    note: String,
+}
+
+async fn set_manual_cost(
+    State(state): State<AppState>,
+    Json(body): Json<ManualCostBody>,
+) -> Result<Json<Value>, ApiError> {
+    if !valid_date(&body.date) {
+        return Err(ApiError::bad("invalid_date", "日期必须是 YYYY-MM-DD"));
+    }
+    if !body.cost.is_finite() || body.cost < 0.0 {
+        return Err(ApiError::bad("invalid_cost", "成本不能为负数"));
+    }
+    if !state
+        .db
+        .ops_accounts()
+        .map_err(ApiError::db)?
+        .iter()
+        .any(|account| account.account_id == body.account_id)
+    {
+        return Err(ApiError::bad("invalid_account", "账号不存在，请先采样"));
+    }
+    state
+        .db
+        .ops_set_manual_cost(body.account_id, &body.date, body.cost, body.note.trim())
+        .map_err(ApiError::db)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ManualCostQuery {
+    account_id: i64,
+    date: String,
+}
+
+async fn merge_ops_wallets(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let target = body
+        .get("target_wallet_key")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let source = body
+        .get("source_wallet_key")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if target.is_empty() || source.is_empty() || target == source {
+        return Err(ApiError::bad(
+            "invalid_wallet",
+            "需要两个不同的钱包 key",
+        ));
+    }
+    ops::merge_wallets(&state, &target, &source).map_err(|err| ApiError::bad("ops_merge_failed", err))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn split_ops_wallet(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let account_id = body
+        .get("account_id")
+        .and_then(|value| value.as_i64())
+        .unwrap_or(0);
+    if account_id <= 0 {
+        return Err(ApiError::bad("invalid_account", "缺少账号 ID"));
+    }
+    let key = ops::split_account(&state, account_id)
+        .map_err(|err| ApiError::bad("ops_split_failed", err))?;
+    Ok(Json(json!({ "ok": true, "wallet_key": key })))
+}
+
+async fn delete_manual_cost(
+    State(state): State<AppState>,
+    Query(query): Query<ManualCostQuery>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .db
+        .ops_delete_manual_cost(query.account_id, &query.date)
+        .map_err(ApiError::db)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;const MAX_ATTACHMENT_TOTAL_BYTES: u64 = 15 * 1024 * 1024;
 const MAX_ATTACHMENTS: usize = 5;
 
 const BLOCKED_ATTACHMENT_EXTENSIONS: [&str; 20] = [

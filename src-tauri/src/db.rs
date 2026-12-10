@@ -130,6 +130,71 @@ pub struct NewCampaignAttachment {
     pub cid: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct OpsAccount {
+    pub account_id: i64,
+    pub name: String,
+    pub platform: String,
+    pub site_url: String,
+    pub status: String,
+    pub wallet_key: String,
+    pub multiplier: f64,
+    pub balance: Option<f64>,
+    pub currency: String,
+    pub balance_status: String,
+    pub last_probe_at: f64,
+    pub updated_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OpsWallet {
+    pub wallet_key: String,
+    pub site_url: String,
+    pub label: String,
+    pub created_at: f64,
+    pub last_seen_at: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpsWalletSnapshot {
+    pub wallet_key: String,
+    pub observed_at: f64,
+    pub balance: f64,
+    pub currency: String,
+    pub source_account_id: i64,
+    pub source_received_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OpsDailyWallet {
+    pub wallet_key: String,
+    pub date: String,
+    pub cost: f64,
+    pub topup: f64,
+    /// 0 = unknown (no baseline), 1 = partial (sampled since first observation), 2 = full day.
+    pub level: i64,
+    pub sample_count: i64,
+    pub updated_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OpsDailyAccount {
+    pub account_id: i64,
+    pub date: String,
+    pub platform: String,
+    pub user_charge: f64,
+    pub updated_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OpsManualCost {
+    pub account_id: i64,
+    pub date: String,
+    pub cost: f64,
+    pub note: String,
+    pub updated_at: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct CampaignStats {
     pub id: i64,
@@ -427,6 +492,11 @@ impl Db {
         if version < 11 {
             conn.execute_batch(include_str!("../migrations/011_ignore_dedupe.sql"))?;
             conn.execute_batch("PRAGMA user_version = 11;")?;
+            version = 11;
+        }
+        if version < 12 {
+            conn.execute_batch(include_str!("../migrations/012_ops_profit.sql"))?;
+            conn.execute_batch("PRAGMA user_version = 12;")?;
         }
         drop(conn);
         // 上次进程中断时 status=sending 的 job 结果未知，按 §17.4 退回队列（Q5）。
@@ -1326,6 +1396,369 @@ impl Db {
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn ops_accounts(&self) -> anyhow::Result<Vec<OpsAccount>> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare(
+            "SELECT account_id, name, platform, site_url, status, wallet_key, multiplier,
+                    balance, currency, balance_status, last_probe_at, updated_at
+             FROM ops_accounts ORDER BY account_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(OpsAccount {
+                account_id: row.get(0)?,
+                name: row.get(1)?,
+                platform: row.get(2)?,
+                site_url: row.get(3)?,
+                status: row.get(4)?,
+                wallet_key: row.get(5)?,
+                multiplier: row.get(6)?,
+                balance: row.get(7)?,
+                currency: row.get(8)?,
+                balance_status: row.get(9)?,
+                last_probe_at: row.get(10)?,
+                updated_at: row.get(11)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ops_upsert_account(
+        &self,
+        account_id: i64,
+        name: &str,
+        platform: &str,
+        site_url: &str,
+        status: &str,
+        wallet_key: &str,
+        multiplier: f64,
+        balance: Option<f64>,
+        currency: &str,
+        balance_status: &str,
+        last_probe_at: f64,
+    ) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "INSERT INTO ops_accounts
+             (account_id, name, platform, site_url, status, wallet_key, multiplier, balance,
+              currency, balance_status, last_probe_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(account_id) DO UPDATE SET
+               name = excluded.name,
+               platform = excluded.platform,
+               site_url = excluded.site_url,
+               status = excluded.status,
+               wallet_key = excluded.wallet_key,
+               multiplier = excluded.multiplier,
+               balance = excluded.balance,
+               currency = excluded.currency,
+               balance_status = excluded.balance_status,
+               last_probe_at = excluded.last_probe_at,
+               updated_at = excluded.updated_at",
+            params![
+                account_id,
+                name,
+                platform,
+                site_url,
+                status,
+                wallet_key,
+                multiplier,
+                balance,
+                currency,
+                balance_status,
+                last_probe_at,
+                now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn ops_wallets(&self) -> anyhow::Result<Vec<OpsWallet>> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare(
+            "SELECT wallet_key, site_url, label, created_at, last_seen_at
+             FROM ops_wallets ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(OpsWallet {
+                wallet_key: row.get(0)?,
+                site_url: row.get(1)?,
+                label: row.get(2)?,
+                created_at: row.get(3)?,
+                last_seen_at: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn ops_upsert_wallet(&self, wallet_key: &str, site_url: &str, label: &str) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        let at = now();
+        conn.execute(
+            "INSERT INTO ops_wallets (wallet_key, site_url, label, created_at, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(wallet_key) DO UPDATE SET
+               site_url = excluded.site_url,
+               label = excluded.label,
+               last_seen_at = excluded.last_seen_at",
+            params![wallet_key, site_url, label, at],
+        )?;
+        Ok(())
+    }
+
+    pub fn ops_last_wallet_snapshot(&self, wallet_key: &str) -> anyhow::Result<Option<OpsWalletSnapshot>> {
+        let conn = self.open()?;
+        Ok(conn
+            .query_row(
+                "SELECT wallet_key, observed_at, balance, currency, source_account_id,
+                        source_received_at
+                 FROM ops_wallet_snapshots
+                 WHERE wallet_key = ?1 ORDER BY observed_at DESC, id DESC LIMIT 1",
+                [wallet_key],
+                |row| {
+                    Ok(OpsWalletSnapshot {
+                        wallet_key: row.get(0)?,
+                        observed_at: row.get(1)?,
+                        balance: row.get(2)?,
+                        currency: row.get(3)?,
+                        source_account_id: row.get(4)?,
+                        source_received_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn ops_insert_wallet_snapshot(&self, snapshot: &OpsWalletSnapshot) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "INSERT INTO ops_wallet_snapshots
+             (wallet_key, observed_at, balance, currency, source_account_id, source_received_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                snapshot.wallet_key,
+                snapshot.observed_at,
+                snapshot.balance,
+                snapshot.currency,
+                snapshot.source_account_id,
+                snapshot.source_received_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn ops_add_daily_wallet(
+        &self,
+        wallet_key: &str,
+        date: &str,
+        cost: f64,
+        topup: f64,
+        level: i64,
+        samples: i64,
+    ) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "INSERT INTO ops_daily_wallets
+             (wallet_key, date, cost, topup, known, sample_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(wallet_key, date) DO UPDATE SET
+               cost = cost + excluded.cost,
+               topup = topup + excluded.topup,
+               known = MAX(known, excluded.known),
+               sample_count = sample_count + excluded.sample_count,
+               updated_at = excluded.updated_at",
+            params![wallet_key, date, cost, topup, level, samples, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn ops_daily_wallets(&self, from: &str, to: &str) -> anyhow::Result<Vec<OpsDailyWallet>> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare(
+            "SELECT wallet_key, date, cost, topup, known, sample_count, updated_at
+             FROM ops_daily_wallets WHERE date >= ?1 AND date <= ?2
+             ORDER BY date, wallet_key",
+        )?;
+        let rows = stmt.query_map([from, to], |row| {
+            Ok(OpsDailyWallet {
+                wallet_key: row.get(0)?,
+                date: row.get(1)?,
+                cost: row.get(2)?,
+                topup: row.get(3)?,
+                level: row.get(4)?,
+                sample_count: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn ops_upsert_daily_account(
+        &self,
+        account_id: i64,
+        date: &str,
+        platform: &str,
+        user_charge: f64,
+    ) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "INSERT INTO ops_daily_accounts (account_id, date, platform, user_charge, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(account_id, date) DO UPDATE SET
+               platform = excluded.platform,
+               user_charge = excluded.user_charge,
+               updated_at = excluded.updated_at",
+            params![account_id, date, platform, user_charge, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn ops_daily_accounts(&self, from: &str, to: &str) -> anyhow::Result<Vec<OpsDailyAccount>> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare(
+            "SELECT account_id, date, platform, user_charge, updated_at
+             FROM ops_daily_accounts WHERE date >= ?1 AND date <= ?2
+             ORDER BY date, account_id",
+        )?;
+        let rows = stmt.query_map([from, to], |row| {
+            Ok(OpsDailyAccount {
+                account_id: row.get(0)?,
+                date: row.get(1)?,
+                platform: row.get(2)?,
+                user_charge: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn ops_manual_costs(&self, from: &str, to: &str) -> anyhow::Result<Vec<OpsManualCost>> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare(
+            "SELECT account_id, date, cost, note, updated_at
+             FROM ops_manual_costs WHERE date >= ?1 AND date <= ?2
+             ORDER BY date, account_id",
+        )?;
+        let rows = stmt.query_map([from, to], |row| {
+            Ok(OpsManualCost {
+                account_id: row.get(0)?,
+                date: row.get(1)?,
+                cost: row.get(2)?,
+                note: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn ops_set_manual_cost(
+        &self,
+        account_id: i64,
+        date: &str,
+        cost: f64,
+        note: &str,
+    ) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "INSERT INTO ops_manual_costs (account_id, date, cost, note, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(account_id, date) DO UPDATE SET
+               cost = excluded.cost,
+               note = excluded.note,
+               updated_at = excluded.updated_at",
+            params![account_id, date, cost, note, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn ops_delete_manual_cost(&self, account_id: i64, date: &str) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "DELETE FROM ops_manual_costs WHERE account_id = ?1 AND date = ?2",
+            params![account_id, date],
+        )?;
+        Ok(())
+    }
+
+    pub fn ops_insert_multiplier_event(
+        &self,
+        account_id: i64,
+        old_value: Option<f64>,
+        new_value: f64,
+    ) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "INSERT INTO ops_multiplier_events (account_id, observed_at, old_value, new_value)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![account_id, now(), old_value, new_value],
+        )?;
+        Ok(())
+    }
+
+    pub fn ops_reassign_account_wallet(
+        &self,
+        account_id: i64,
+        wallet_key: &str,
+    ) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE ops_accounts SET wallet_key = ?2, updated_at = ?3 WHERE account_id = ?1",
+            params![account_id, wallet_key, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Move every account and all history from `source` into `target`.
+    pub fn ops_merge_wallets(&self, target: &str, source: &str) -> anyhow::Result<()> {
+        if target == source {
+            return Ok(());
+        }
+        let conn = self.open()?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE ops_accounts SET wallet_key = ?1 WHERE wallet_key = ?2",
+            params![target, source],
+        )?;
+        tx.execute(
+            "INSERT INTO ops_daily_wallets (wallet_key, date, cost, topup, known, sample_count, updated_at)
+             SELECT ?1, date, cost, topup, known, sample_count, updated_at
+             FROM ops_daily_wallets WHERE wallet_key = ?2
+             ON CONFLICT(wallet_key, date) DO UPDATE SET
+               cost = cost + excluded.cost,
+               topup = topup + excluded.topup,
+               known = MAX(known, excluded.known),
+               sample_count = sample_count + excluded.sample_count,
+               updated_at = MAX(updated_at, excluded.updated_at)",
+            params![target, source],
+        )?;
+        tx.execute(
+            "DELETE FROM ops_daily_wallets WHERE wallet_key = ?1",
+            [source],
+        )?;
+        tx.execute(
+            "UPDATE ops_wallet_snapshots SET wallet_key = ?1 WHERE wallet_key = ?2",
+            params![target, source],
+        )?;
+        tx.execute(
+            "UPDATE ops_balance_events SET wallet_key = ?1 WHERE wallet_key = ?2",
+            params![target, source],
+        )?;
+        tx.execute("DELETE FROM ops_wallets WHERE wallet_key = ?1", [source])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn ops_delete_wallet_if_empty(&self, wallet_key: &str) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "DELETE FROM ops_wallets
+             WHERE wallet_key = ?1
+               AND NOT EXISTS (SELECT 1 FROM ops_accounts WHERE wallet_key = ?1)",
+            [wallet_key],
+        )?;
+        Ok(())
     }
 
     pub fn start_campaign(&self, id: i64) -> anyhow::Result<()> {

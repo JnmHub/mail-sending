@@ -306,3 +306,45 @@
 - 多任务并发：同一时刻允许多少个 campaign 在跑？
 - 日志保留：`events` 表是否需要轮转/归档？
 - 打包：安装包、自动更新、代码签名是否在 v1 范围？
+
+## 7. sub2api 运维/利润模块（v0.4）
+
+### 7.1 模块划分
+
+- `src-tauri/src/ops.rs`：采样、钱包归并、日成本/利润聚合、倍率变化记录。
+- `src-tauri/migrations/012_ops_profit.sql`：`ops_wallets`、`ops_accounts`、`ops_wallet_snapshots`、`ops_balance_events`、`ops_daily_wallets`、`ops_daily_accounts`、`ops_manual_costs`、`ops_multiplier_events`。
+- `src-tauri/src/api.rs`：`/api/mailer/ops/*` 路由与 handler。
+- `ui/src/pages/ops-page.tsx`：利润页与钱包管理弹窗。
+
+### 7.2 采样流程
+
+1. 读取 `sub2api_base_url` / `sub2api_admin_key`（管理员 Key `x-api-key`）。
+2. 分页拉 `/api/v1/admin/accounts`（站点、平台、倍率）与 `/api/v1/admin/accounts/upstream-billing-rates`（余额快照、探针时间）。
+3. 用规范 host + 余额指纹把账号归入钱包；账号一旦归入钱包即保持稳定，除非手动合并/拆分。
+4. 每个钱包取本次采样中**观察时间最新**的余额，和上次快照比较：
+   - 余额下降 → 当日成本 +Δ；
+   - 余额上升 → 当日充值 +Δ；
+   - 观察时间不新于上次快照 → 丢弃。
+5. `POST /api/v1/admin/accounts/today-stats/batch` 拉每个账号今日 `user_cost`，写入 `ops_daily_accounts`。
+6. 倍率变化写入 `ops_multiplier_events`。
+
+### 7.3 日成本级别
+
+| `ops_daily_wallets.known` | 含义 | 报表来源 |
+|---|---|---|
+| 0 | 当天没有可用基线 | 未知 |
+| 1 | 当天有基线但不是 0 点前采样 | `balance_partial` |
+| 2 | 当天 0 点前已有快照 | `balance` |
+
+### 7.4 利润聚合
+
+- 钱包日成本扣除该钱包成员的手动成本后，按成员当天用户扣费占比分摊；无扣费时均摊。
+- 手动成本优先于系统成本。
+- 未知成本行不计入合计，单独汇总 `unknown_user_charge`。
+- 共享钱包只计一次成本，避免多账号重复扣减。
+
+### 7.5 限制
+
+- 管理员 API 脱敏 `api_key`，无法精确判断共享钱包；只能 host + 余额指纹启发式 + 手动修正。
+- 应用停机期间没有快照；停机跨天时，恢复后的第一次差额会落在恢复当天。
+- `today-stats` 只提供今日数据，历史用户扣费只能在采样时点落库。

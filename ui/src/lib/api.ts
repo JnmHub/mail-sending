@@ -366,6 +366,85 @@ export interface Sub2ApiImportResult {
   group_skipped: number
 }
 
+export interface OpsTotals {
+  user_charge: number
+  upstream_cost: number
+  profit: number
+  margin: number
+  unknown_accounts: number
+  unknown_user_charge: number
+  known_rows: number
+  partial_cost: number
+  partial_rows: number
+}
+
+export interface OpsRow {
+  account_id: number
+  account_name: string
+  platform: string
+  wallet_key: string
+  wallet_label: string
+  date: string
+  user_charge: number
+  upstream_cost: number | null
+  profit: number | null
+  margin: number | null
+  cost_source: string
+  multiplier: number
+  balance: number | null
+  currency: string
+  balance_status: string
+  manual_note: string
+}
+
+export interface OpsAccountView {
+  account_id: number
+  name: string
+  platform: string
+  wallet_key: string
+  multiplier: number
+  balance: number | null
+  currency: string
+  balance_status: string
+}
+
+export interface OpsWalletView {
+  wallet_key: string
+  label: string
+  site_url: string
+  accounts: number
+}
+
+export interface OpsReport {
+  from: string
+  to: string
+  totals: OpsTotals
+  previous: OpsTotals | null
+  rows: OpsRow[]
+  accounts: OpsAccountView[]
+  wallets: OpsWalletView[]
+}
+
+export interface OpsSettings {
+  sample_interval_minutes: number
+  last_sample_at: number
+  last_attempt_at: number
+  last_error: string
+  last_report: unknown
+  accounts: number
+  wallets: number
+  configured: boolean
+}
+
+export interface OpsSampleReport {
+  accounts: number
+  wallets: number
+  balances: number
+  unknown_balances: number
+  user_charges: number
+  warnings: string[]
+}
+
 export interface CouponRule {
   id: number
   name: string
@@ -595,6 +674,54 @@ export const api = {
     request<UploadedAttachment>("/attachments/upload", {
       method: "POST",
       body: JSON.stringify({ filename, data, inline }),
+    }),
+  opsSettings: () => request<OpsSettings>("/ops/settings"),
+  saveOpsSettings: (sample_interval_minutes: number) =>
+    request<{ ok: boolean; sample_interval_minutes: number }>("/ops/settings", {
+      method: "PUT",
+      body: JSON.stringify({ sample_interval_minutes }),
+    }),
+  sampleOps: () =>
+    request<OpsSampleReport>("/ops/sample", { method: "POST" }),
+  opsReport: (params: {
+    from: string
+    to: string
+    platform?: string
+    account_id?: number
+    include_unknown?: boolean
+  }) => {
+    const search = new URLSearchParams()
+    search.set("from", params.from)
+    search.set("to", params.to)
+    if (params.platform) search.set("platform", params.platform)
+    if (params.account_id) search.set("account_id", String(params.account_id))
+    if (params.include_unknown) search.set("include_unknown", "true")
+    return request<OpsReport>(`/ops/report?${search.toString()}`)
+  },
+  setOpsManualCost: (input: {
+    account_id: number
+    date: string
+    cost: number
+    note?: string
+  }) =>
+    request<{ ok: boolean }>("/ops/manual-cost", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+  deleteOpsManualCost: (account_id: number, date: string) =>
+    request<{ ok: boolean }>(
+      `/ops/manual-cost?account_id=${account_id}&date=${date}`,
+      { method: "DELETE" },
+    ),
+  mergeOpsWallets: (target_wallet_key: string, source_wallet_key: string) =>
+    request<{ ok: boolean }>("/ops/wallets/merge", {
+      method: "POST",
+      body: JSON.stringify({ target_wallet_key, source_wallet_key }),
+    }),
+  splitOpsWallet: (account_id: number) =>
+    request<{ ok: boolean; wallet_key: string }>("/ops/wallets/split", {
+      method: "POST",
+      body: JSON.stringify({ account_id }),
     }),
   checkCampaignSent: (id: number) =>
     request<CheckSentResult>(`/campaigns/${id}/check-sent`, { method: "POST" }),

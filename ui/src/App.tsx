@@ -28,6 +28,7 @@ import { CampaignsPage } from "@/pages/campaigns-page"
 import { CouponsPage } from "@/pages/coupons-page"
 import { CustomersPage } from "@/pages/customers-page"
 import { LogsPage } from "@/pages/logs-page"
+import { OpsPage } from "@/pages/ops-page"
 import { RecipientsPage } from "@/pages/recipients-page"
 import { TemplatesPage } from "@/pages/templates-page"
 import {
@@ -344,6 +345,8 @@ export default function App() {
         <SidebarInset className="min-h-0 min-w-0 overflow-hidden">
           {page === "recipients" ? (
             <RecipientsPage />
+          ) : page === "ops" ? (
+            <OpsPage />
           ) : page === "customers" ? (
             <CustomersPage />
           ) : page === "templates" ? (
