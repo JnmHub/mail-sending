@@ -130,7 +130,7 @@ function Stat({
 }
 
 function compareProfit(totals: OpsTotals, previous: OpsTotals | null) {
-  if (!previous) return null
+  if (!previous || previous.known_rows === 0) return null
   const delta = totals.profit - previous.profit
   if (Math.abs(previous.profit) < 0.000001) return { delta, percent: null }
   return {
@@ -448,11 +448,28 @@ export function OpsPage() {
           </Alert>
         ) : null}
 
+        {totals.unknown_user_charge > 0 ? (
+          <Alert>
+            <CircleAlert />
+            <AlertTitle>
+              还有 {totals.unknown_accounts} 个账号成本未结算
+            </AlertTitle>
+            <AlertDescription>
+              这些账号当天扣费 {formatMoney(totals.unknown_user_charge)} 暂未计入利润。
+              余额成本要等同一钱包至少两次探针数据（通常 5–60 分钟）；等不及可以在表格里手动补录成本。
+            </AlertDescription>
+          </Alert>
+        ) : null}
+
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           <Stat
             label="用户扣费"
             value={formatMoney(totals.user_charge)}
-            hint={`已结算账号 ${totals.known_rows} 行`}
+            hint={
+              totals.unknown_user_charge > 0
+                ? `已结算 ${totals.known_rows} 行 · 未结算 ${formatMoney(totals.unknown_user_charge)}`
+                : `已结算 ${totals.known_rows} 行`
+            }
             icon={Coins}
           />
           <Stat
@@ -465,13 +482,16 @@ export function OpsPage() {
             label="利润"
             value={formatMoney(totals.profit)}
             hint={
-              comparison
+              (comparison
                 ? `${comparison.delta >= 0 ? "较昨日改善" : "较昨日恶化"} ${formatMoney(Math.abs(comparison.delta))}${
                     comparison.percent === null
                       ? ""
                       : `（${comparison.percent >= 0 ? "+" : ""}${comparison.percent.toFixed(1)}%）`
                   }`
-                : "暂无昨日对比"
+                : "暂无昨日对比") +
+              (totals.unknown_user_charge > 0
+                ? ` · 未含 ${totals.unknown_accounts} 个未结算账号`
+                : "")
             }
             tone={profitTone}
             icon={totals.profit >= 0 ? TrendingUp : TrendingDown}
@@ -481,7 +501,7 @@ export function OpsPage() {
             value={formatPct(totals.margin)}
             hint={
               totals.unknown_accounts > 0
-                ? `${totals.unknown_accounts} 个未知成本账号，扣费 ${formatMoney(totals.unknown_user_charge)} 未合计`
+                ? "未结算账号不计入毛利率"
                 : totals.partial_rows > 0
                   ? `其中 ${formatMoney(totals.partial_cost)} 为今日部分成本（自首次采样起）`
                   : "全部账号成本已知"
@@ -645,7 +665,9 @@ export function OpsPage() {
                         {formatMoney(row.user_charge)}
                       </TableCell>
                       <TableCell className="text-right tabular-nums">
-                        {formatMoney(row.upstream_cost)}
+                        {row.upstream_cost === null
+                          ? "待基线"
+                          : formatMoney(row.upstream_cost)}
                       </TableCell>
                       <TableCell
                         className={

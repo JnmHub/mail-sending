@@ -94,7 +94,7 @@ export function AppSidebar({
       </SidebarContent>
       <SidebarFooter>
         <div className="px-2 py-1 text-xs text-muted-foreground group-data-[collapsible=icon]:hidden">
-          v0.3.0 · 本地模式
+          v{__APP_VERSION__} · 本地模式
         </div>
       </SidebarFooter>
       <SidebarRail />

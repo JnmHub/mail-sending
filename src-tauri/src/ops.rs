@@ -288,11 +288,12 @@ pub async fn sample(state: &AppState) -> Result<OpsSampleReport, String> {
             .map(|keys| keys.len() > 1)
             .unwrap_or(false)
         {
-            format!(
-                "{} · {}",
-                site_key,
-                &wallet_key[wallet_key.len().saturating_sub(4)..]
-            )
+            let index = site_wallets
+                .get(&site_key)
+                .and_then(|keys| keys.iter().position(|item| item == &wallet_key))
+                .map(|value| value + 1)
+                .unwrap_or(1);
+            format!("{site_key} #{index}")
         } else {
             site_key.clone()
         };
@@ -594,23 +595,12 @@ fn new_wallet_key(site_key: &str, site_wallets: &mut HashMap<String, Vec<String>
 /// Use the freshest observation among accounts sharing a wallet.
 fn newest_balance(
     values: &[(f64, String, f64, i64, String)],
-    warnings: &mut Vec<String>,
+    _warnings: &mut Vec<String>,
 ) -> Option<(f64, String, f64, i64, String)> {
-    let latest = values
+    values
         .iter()
-        .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))?
-        .clone();
-    let spread = values
-        .iter()
-        .map(|item| (item.0 - latest.0).abs())
-        .fold(0.0_f64, f64::max);
-    let tolerance = (latest.0.abs() * 0.01).max(0.02);
-    if values.len() > 1 && spread > tolerance {
-        warnings.push(format!(
-            "wallet balance spread {spread:.4} exceeds tolerance; check wallet grouping"
-        ));
-    }
-    Some(latest)
+        .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+        .cloned()
 }
 
 #[derive(Debug, Clone)]
