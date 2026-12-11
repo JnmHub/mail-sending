@@ -2205,20 +2205,51 @@ impl Db {
     }
 
     pub fn list_jobs(&self, campaign_id: i64, limit: i64) -> anyhow::Result<Vec<JobDto>> {
+        self.list_jobs_filtered(campaign_id, None, limit, 0)
+    }
+
+    pub fn list_jobs_filtered(
+        &self,
+        campaign_id: i64,
+        status: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<Vec<JobDto>> {
         let conn = self.open()?;
-        let mut stmt = conn.prepare(
-            "SELECT j.id, j.campaign_id, j.sender_id, COALESCE(s.email, ''), j.to_email,
+        let base_select = "SELECT j.id, j.campaign_id, j.sender_id, COALESCE(s.email, ''), j.to_email,
                     j.subject, j.body, j.from_name, j.format, j.status, j.attempts,
                     j.message_id, j.error, j.scheduled_at, j.sent_at, j.recipient_id, j.imap_verified,
-                        j.coupon_rule_id, j.coupon_type, j.coupon_value, j.coupon_validity_days,
-                        j.coupon_group_id, j.coupon_expires_in_days, j.coupon_code, j.coupon_status,
-                        j.coupon_error,
-                        j.coupon_expires_at, j.coupon_attempts, j.external_user_id
-             FROM jobs j LEFT JOIN senders s ON s.id = j.sender_id
-             WHERE j.campaign_id = ?1 ORDER BY j.id DESC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![campaign_id, limit], job_from_row)?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+                    j.coupon_rule_id, j.coupon_type, j.coupon_value, j.coupon_validity_days,
+                    j.coupon_group_id, j.coupon_expires_in_days, j.coupon_code, j.coupon_status,
+                    j.coupon_error,
+                    j.coupon_expires_at, j.coupon_attempts, j.external_user_id
+             FROM jobs j LEFT JOIN senders s ON s.id = j.sender_id";
+        let order = match status {
+            Some("queued") => "ORDER BY j.id ASC",
+            Some("sent") | Some("failed") | Some("aborted") => "ORDER BY j.sent_at DESC, j.id DESC",
+            _ => {
+                "ORDER BY CASE j.status
+                     WHEN 'sending' THEN 0
+                     WHEN 'failed' THEN 1
+                     WHEN 'sent' THEN 2
+                     WHEN 'queued' THEN 3
+                     ELSE 4
+                 END ASC, j.sent_at DESC, j.id ASC"
+            }
+        };
+        if let Some(status) = status {
+            let sql = format!(
+                "{base_select} WHERE j.campaign_id = ?1 AND j.status = ?2 {order} LIMIT ?3 OFFSET ?4"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![campaign_id, status, limit, offset], job_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        } else {
+            let sql = format!("{base_select} WHERE j.campaign_id = ?1 {order} LIMIT ?2 OFFSET ?3");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![campaign_id, limit, offset], job_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }
     }
 
     pub fn unverified_sent_jobs(

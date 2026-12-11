@@ -277,4 +277,42 @@ mod tests {
         assert!(rendered.contains(&"Hi R1"));
         assert!(rendered.contains(&"Hi r2"));
     }
+
+    #[test]
+    fn list_jobs_shows_sent_before_higher_id_queued_and_supports_filter() {
+        let (_dir, db) = temp_db();
+        seed(&db);
+        let template = db.template(1).unwrap().unwrap();
+        let id = db
+            .create_campaign("c", 1, &[1, 2], 2, 3.0, 5, 45.0, 0, true, false)
+            .unwrap();
+        let campaign = db.campaign(id).unwrap().unwrap();
+        build_jobs(&db, &campaign, &template, 30).unwrap();
+
+        // Mark the lower-id job as sent while leaving the higher-id job queued.
+        let conn = db.open().unwrap();
+        let min_id: i64 = conn
+            .query_row(
+                "SELECT MIN(id) FROM jobs WHERE campaign_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE jobs SET status = 'sent', sent_at = 1000.0 WHERE id = ?1",
+            [min_id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let all = db.list_jobs_filtered(id, None, 1, 0).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].status, "sent");
+        assert_eq!(all[0].id, min_id);
+
+        let queued = db.list_jobs_filtered(id, Some("queued"), 10, 0).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].status, "queued");
+        assert_ne!(queued[0].id, min_id);
+    }
 }

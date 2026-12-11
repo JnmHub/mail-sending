@@ -636,8 +636,18 @@ export const api = {
     request<{ ok: boolean; aborted: number }>(`/campaigns/${id}/abort`, {
       method: "POST",
     }),
-  campaignJobs: (id: number, limit = 100) =>
-    request<Job[]>(`/campaigns/${id}/jobs?limit=${limit}`),
+  campaignJobs: (
+    id: number,
+    limit = 200,
+    status?: string,
+    offset = 0,
+  ) => {
+    const search = new URLSearchParams()
+    search.set("limit", String(limit))
+    if (status && status !== "all") search.set("status", status)
+    if (offset > 0) search.set("offset", String(offset))
+    return request<Job[]>(`/campaigns/${id}/jobs?${search.toString()}`)
+  },
   campaignJob: (campaignId: number, jobId: number) =>
     request<JobDetail>(`/campaigns/${campaignId}/jobs/${jobId}`),
   patchCampaignJob: (

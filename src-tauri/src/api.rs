@@ -1987,6 +1987,8 @@ async fn bulk_campaigns(
 #[derive(Debug, Deserialize)]
 struct JobQuery {
     limit: Option<i64>,
+    offset: Option<i64>,
+    status: Option<String>,
 }
 
 async fn list_jobs(
@@ -2001,8 +2003,24 @@ async fn list_jobs(
             "任务不存在",
         ));
     }
-    let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    Ok(Json(state.db.list_jobs(id, limit).map_err(ApiError::db)?))
+    let limit = query.limit.unwrap_or(200).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let status = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != "all");
+    if let Some(status) = status {
+        if !matches!(status, "queued" | "sending" | "sent" | "failed" | "aborted") {
+            return Err(ApiError::bad("invalid_status", "无效的任务状态筛选"));
+        }
+    }
+    Ok(Json(
+        state
+            .db
+            .list_jobs_filtered(id, status, limit, offset)
+            .map_err(ApiError::db)?,
+    ))
 }
 
 async fn get_campaign_job(

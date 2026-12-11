@@ -136,6 +136,10 @@ export function CampaignsPage() {
   const [progressId, setProgressId] = useState<number | null>(null)
   const [stats, setStats] = useState<CampaignStats | null>(null)
   const [jobs, setJobs] = useState<Job[]>([])
+  const [jobFilter, setJobFilter] = useState<
+    "all" | "queued" | "sending" | "sent" | "failed" | "aborted"
+  >("all")
+  const [jobPage, setJobPage] = useState(0)
   const [editJob, setEditJob] = useState<JobDetail | null>(null)
   const [editSubject, setEditSubject] = useState("")
   const [editBody, setEditBody] = useState("")
@@ -312,7 +316,9 @@ export function CampaignsPage() {
                 : undefined,
           },
         )
-        setJobs(await api.campaignJobs(progressId, 200))
+        setJobs(
+          await api.campaignJobs(progressId, 200, jobFilter, jobPage * 200),
+        )
       } else {
         toast.error("核对失败", {
           description: result.detail ?? result.error,
@@ -368,6 +374,8 @@ export function CampaignsPage() {
   }
 
   useEffect(() => {
+    setJobFilter("all")
+    setJobPage(0)
     if (progressId === null) {
       sourceRef.current?.close()
       sourceRef.current = null
@@ -376,21 +384,12 @@ export function CampaignsPage() {
       return
     }
     let cancelled = false
-    const loadOnce = async () => {
-      try {
-        const [nextStats, nextJobs] = await Promise.all([
-          api.campaignStats(progressId),
-          api.campaignJobs(progressId, 200),
-        ])
-        if (!cancelled) {
-          setStats(nextStats)
-          setJobs(nextJobs)
-        }
-      } catch {
-        // 保持上一帧
-      }
-    }
-    void loadOnce()
+    api
+      .campaignStats(progressId)
+      .then((nextStats) => {
+        if (!cancelled) setStats(nextStats)
+      })
+      .catch(() => {})
 
     const source = new EventSource(apiUrl(`/campaigns/${progressId}/stats/stream`))
     source.addEventListener("stats", (event) => {
@@ -405,14 +404,37 @@ export function CampaignsPage() {
       }
     })
     sourceRef.current = source
-    const timer = window.setInterval(() => void loadOnce(), 3000)
     return () => {
       cancelled = true
       source.close()
       sourceRef.current = null
-      window.clearInterval(timer)
     }
   }, [progressId])
+
+  useEffect(() => {
+    if (progressId === null) return
+    let cancelled = false
+    const loadJobs = async () => {
+      try {
+        const [nextStats, nextJobs] = await Promise.all([
+          api.campaignStats(progressId),
+          api.campaignJobs(progressId, 200, jobFilter, jobPage * 200),
+        ])
+        if (!cancelled) {
+          setStats(nextStats)
+          setJobs(nextJobs)
+        }
+      } catch {
+        // 保持上一帧
+      }
+    }
+    void loadJobs()
+    const timer = window.setInterval(() => void loadJobs(), 3000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [progressId, jobFilter, jobPage])
 
   const allSelected =
     campaigns.length > 0 && campaigns.every((campaign) => selected.has(campaign.id))
@@ -1297,13 +1319,49 @@ export function CampaignsPage() {
 
           {stats ? (
             <div className="flex flex-wrap items-center gap-2 text-sm">
-              <Badge variant="secondary">排队 {stats.queued}</Badge>
-              <Badge variant="outline">发送中 {stats.sending}</Badge>
-              <Badge>已发送 {stats.sent}</Badge>
-              <Badge variant="destructive">失败 {stats.failed}</Badge>
-              {stats.aborted > 0 ? (
-                <Badge variant="outline">终止 {stats.aborted}</Badge>
-              ) : null}
+              {(
+                [
+                  { key: "all", label: `全部 ${stats.total}` },
+                  { key: "sent", label: `已发送 ${stats.sent}` },
+                  { key: "queued", label: `排队 ${stats.queued}` },
+                  { key: "sending", label: `发送中 ${stats.sending}` },
+                  { key: "failed", label: `失败 ${stats.failed}` },
+                  ...(stats.aborted > 0
+                    ? [{ key: "aborted" as const, label: `终止 ${stats.aborted}` }]
+                    : []),
+                ] as Array<{
+                  key: "all" | "queued" | "sending" | "sent" | "failed" | "aborted"
+                  label: string
+                }>
+              ).map((item) => {
+                const active = jobFilter === item.key
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => {
+                      setJobFilter(item.key)
+                      setJobPage(0)
+                    }}
+                    className="cursor-pointer rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <Badge
+                      variant={
+                        active
+                          ? item.key === "failed"
+                            ? "destructive"
+                            : "default"
+                          : item.key === "failed" && stats.failed > 0
+                            ? "destructive"
+                            : "outline"
+                      }
+                      className={active ? "" : "opacity-80 hover:opacity-100"}
+                    >
+                      {item.label}
+                    </Badge>
+                  </button>
+                )
+              })}
               {stats.sent > 0 ? (
                 <Button
                   variant="outline"
@@ -1338,17 +1396,31 @@ export function CampaignsPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {jobs.slice(0, 100).map((job) => (
+                {jobs.map((job) => (
                   <TableRow key={job.id}>
                     <TableCell className="text-xs">{job.to_email}</TableCell>
                     <TableCell className="text-xs">{job.sender_email}</TableCell>
                     <TableCell>
-                      <Badge variant="outline">
+                      <Badge
+                        variant={
+                          job.status === "failed"
+                            ? "destructive"
+                            : job.status === "sending"
+                              ? "default"
+                              : "outline"
+                        }
+                        className={
+                          job.status === "sent"
+                            ? "border-emerald-500/40 text-emerald-700"
+                            : undefined
+                        }
+                      >
                         {JOB_STATUS[job.status] ?? job.status}
                       </Badge>
                     </TableCell>
                     <TableCell className="max-w-40 text-xs">
-                      {job.coupon_code ? (                        <code
+                      {job.coupon_code ? (
+                        <code
                           className="block truncate rounded bg-muted px-1 py-0.5"
                           title={job.coupon_code}
                         >
@@ -1399,13 +1471,58 @@ export function CampaignsPage() {
                 {jobs.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={8} className="py-8 text-center text-sm text-muted-foreground">
-                      还没有队列，点「开始」生成。
+                      {jobFilter === "all"
+                        ? "还没有队列，点「开始」生成。"
+                        : "当前筛选状态下没有记录。"}
                     </TableCell>
                   </TableRow>
                 ) : null}
               </TableBody>
             </Table>
           </div>
+
+          {(() => {
+            const filteredTotal = !stats
+              ? 0
+              : jobFilter === "all"
+                ? stats.total
+                : jobFilter === "sent"
+                  ? stats.sent
+                  : jobFilter === "queued"
+                    ? stats.queued
+                    : jobFilter === "sending"
+                      ? stats.sending
+                      : jobFilter === "failed"
+                        ? stats.failed
+                        : stats.aborted
+            const totalPages = Math.max(1, Math.ceil(filteredTotal / 200))
+            if (totalPages <= 1 && jobPage === 0) return null
+            return (
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
+                <span>
+                  第 {jobPage + 1} / {totalPages} 页 · 共 {filteredTotal} 条
+                </span>
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={jobPage === 0}
+                    onClick={() => setJobPage((p) => Math.max(0, p - 1))}
+                  >
+                    上一页
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={jobPage + 1 >= totalPages}
+                    onClick={() => setJobPage((p) => p + 1)}
+                  >
+                    下一页
+                  </Button>
+                </div>
+              </div>
+            )
+          })()}
         </DialogContent>
       </Dialog>
 
