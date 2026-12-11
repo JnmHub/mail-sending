@@ -320,13 +320,14 @@
 
 1. 读取 `sub2api_base_url` / `sub2api_admin_key`（管理员 Key `x-api-key`）。
 2. 分页拉 `/api/v1/admin/accounts`（站点、平台、倍率）与 `/api/v1/admin/accounts/upstream-billing-rates`（余额快照、探针时间）。
-3. 用规范 host + 余额指纹把账号归入钱包；账号一旦归入钱包即保持稳定，除非手动合并/拆分。
-4. 每个钱包取本次采样中**观察时间最新**的余额，和上次快照比较：
+3. **主动刷新**：对余额快照过期（默认 15 分钟，可配置，0 关闭）且状态不是 `unsupported` 的活跃账号，调用 `POST /api/v1/admin/accounts/upstream-billing-probe/batch`（每批 ≤20）强制探针，再重新拉取 rates。sub2api 自己的探针可能几小时才轮一次，只读缓存会长期拿不到新余额。
+4. **自动归并**：同站点、余额几乎相同（≤0.05%，且不全为 0）的钱包视为同一上游钱包，自动合并；手动拆分过的钱包写入 `ops_wallet_locks`，不再被自动合并。
+5. 每个钱包取本次采样中**观察时间最新**的余额，和上次快照比较：
    - 余额下降 → 当日成本 +Δ；
    - 余额上升 → 当日充值 +Δ；
    - 观察时间不新于上次快照 → 丢弃。
-5. `POST /api/v1/admin/accounts/today-stats/batch` 拉每个账号今日 `user_cost`，写入 `ops_daily_accounts`。
-6. 倍率变化写入 `ops_multiplier_events`。
+6. `POST /api/v1/admin/accounts/today-stats/batch` 拉每个账号今日 `user_cost`，写入 `ops_daily_accounts`。
+7. 倍率变化写入 `ops_multiplier_events`。
 
 ### 7.3 日成本级别
 
@@ -348,3 +349,11 @@
 - 管理员 API 脱敏 `api_key`，无法精确判断共享钱包；只能 host + 余额指纹启发式 + 手动修正。
 - 应用停机期间没有快照；停机跨天时，恢复后的第一次差额会落在恢复当天。
 - `today-stats` 只提供今日数据，历史用户扣费只能在采样时点落库。
+- 上游接口确实返回 404 / `unsupported` 的账号无法自动取余额（界面余额列显示「不支持」），只能手动补录。
+
+### 7.6 主动探针与自动归并（v0.3.3）
+
+- 默认每 15 分钟对过期账号强制探针一次；可通过 `force_probe_minutes` 调整，0 关闭。
+- 强制探针会把上游真实余额写回 sub2api 快照，因此「余额指纹」不再受陈旧缓存影响。
+- 同站点余额相同的钱包自动合并，避免多个钱包重复扣成本；手动拆分通过 `ops_wallet_locks` 锁定。
+- 实测：aresaicode 三个账号、riyuexy 五个账号在强制探针后余额完全一致，自动合并为单个钱包。

@@ -2180,11 +2180,15 @@ async fn save_scheduler_settings(
 
 #[derive(Debug, Deserialize)]
 struct OpsSettingsBody {
-    sample_interval_minutes: i64,
+    #[serde(default)]
+    sample_interval_minutes: Option<i64>,
+    #[serde(default)]
+    force_probe_minutes: Option<i64>,
 }
 
 async fn ops_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let interval = ops::sample_interval_minutes(&state);
+    let force = ops::force_probe_minutes(&state);
     let last_sample_at = state
         .db
         .meta_get("ops_last_sample_at")
@@ -2223,6 +2227,7 @@ async fn ops_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
         .is_empty();
     Ok(Json(json!({
         "sample_interval_minutes": interval,
+        "force_probe_minutes": force,
         "last_sample_at": last_sample_at,
         "last_attempt_at": last_attempt_at,
         "last_error": last_error,
@@ -2237,15 +2242,31 @@ async fn save_ops_settings(
     State(state): State<AppState>,
     Json(body): Json<OpsSettingsBody>,
 ) -> Result<Json<Value>, ApiError> {
-    if !(1..=1440).contains(&body.sample_interval_minutes) {
-        return Err(ApiError::bad(
-            "invalid_interval",
-            "采样间隔必须在 1–1440 分钟",
-        ));
+    let mut interval = ops::sample_interval_minutes(&state);
+    if let Some(value) = body.sample_interval_minutes {
+        if !(1..=1440).contains(&value) {
+            return Err(ApiError::bad(
+                "invalid_interval",
+                "采样间隔必须在 1–1440 分钟",
+            ));
+        }
+        interval = ops::set_sample_interval(&state, value).map_err(ApiError::db)?;
     }
-    let interval = ops::set_sample_interval(&state, body.sample_interval_minutes)
-        .map_err(ApiError::db)?;
-    Ok(Json(json!({ "ok": true, "sample_interval_minutes": interval })))
+    let mut force = ops::force_probe_minutes(&state);
+    if let Some(value) = body.force_probe_minutes {
+        if !(0..=1440).contains(&value) {
+            return Err(ApiError::bad(
+                "invalid_force_probe",
+                "主动刷新间隔必须在 0–1440 分钟",
+            ));
+        }
+        force = ops::set_force_probe_minutes(&state, value).map_err(ApiError::db)?;
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "sample_interval_minutes": interval,
+        "force_probe_minutes": force,
+    })))
 }
 
 async fn sample_ops(State(state): State<AppState>) -> Result<Json<ops::OpsSampleReport>, ApiError> {

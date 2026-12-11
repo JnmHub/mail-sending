@@ -100,6 +100,16 @@ fn meta_i64(state: &AppState, key: &str, fallback: i64) -> i64 {
         .unwrap_or(fallback)
 }
 
+fn meta_f64(state: &AppState, key: &str, fallback: f64) -> f64 {
+    state
+        .db
+        .meta_get(key)
+        .ok()
+        .flatten()
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(fallback)
+}
+
 pub fn sample_interval_minutes(state: &AppState) -> i64 {
     meta_i64(state, "ops_sample_interval_minutes", DEFAULT_INTERVAL_MINUTES)
         .clamp(1, MAX_INTERVAL_MINUTES)
@@ -110,6 +120,21 @@ pub fn set_sample_interval(state: &AppState, minutes: i64) -> anyhow::Result<i64
     state
         .db
         .meta_set("ops_sample_interval_minutes", &minutes.to_string())?;
+    Ok(minutes)
+}
+
+pub const DEFAULT_FORCE_PROBE_MINUTES: i64 = 15;
+
+pub fn force_probe_minutes(state: &AppState) -> i64 {
+    meta_i64(state, "ops_force_probe_minutes", DEFAULT_FORCE_PROBE_MINUTES)
+        .clamp(0, MAX_INTERVAL_MINUTES)
+}
+
+pub fn set_force_probe_minutes(state: &AppState, minutes: i64) -> anyhow::Result<i64> {
+    let minutes = minutes.clamp(0, MAX_INTERVAL_MINUTES);
+    state
+        .db
+        .meta_set("ops_force_probe_minutes", &minutes.to_string())?;
     Ok(minutes)
 }
 
@@ -153,6 +178,11 @@ pub fn split_account(state: &AppState, account_id: i64) -> Result<String, String
         .db
         .ops_reassign_account_wallet(account_id, &key)
         .map_err(|err| err.to_string())?;
+    // Keep manual splits stable: automatic merging must not undo them.
+    state
+        .db
+        .ops_lock_wallet(&key)
+        .map_err(|err| err.to_string())?;
     state
         .db
         .ops_delete_wallet_if_empty(&account.wallet_key)
@@ -164,7 +194,7 @@ pub fn spawn(state: AppState) {
     tokio::spawn(async move {
         loop {
             let interval = sample_interval_minutes(&state);
-            let last_attempt = meta_i64(&state, "ops_last_attempt_at", 0) as f64;
+            let last_attempt = meta_f64(&state, "ops_last_attempt_at", 0.0);
             if db::now() - last_attempt >= interval as f64 * 60.0 {
                 let _ = state
                     .db
@@ -200,13 +230,33 @@ pub async fn sample(state: &AppState) -> Result<OpsSampleReport, String> {
         return Err("sub2api is not configured".to_string());
     }
     let accounts = fetch_accounts(state, &base_url, &api_key).await?;
-    let rates = fetch_rates(state, &base_url, &api_key).await?;
+    let mut warnings = Vec::new();
+    let mut rate_map: HashMap<i64, RateInfo> = fetch_rates(state, &base_url, &api_key)
+        .await?
+        .into_iter()
+        .map(|item| (item.account_id, item))
+        .collect();
+
+    // Cached probe snapshots can be hours or days old. Force a refresh for stale
+    // accounts so balance grouping and cost deltas use current values.
+    if refresh_stale_probes(state, &base_url, &api_key, &accounts, &rate_map, &mut warnings).await {
+        if let Ok(rates) = fetch_rates(state, &base_url, &api_key).await {
+            rate_map = rates
+                .into_iter()
+                .map(|item| (item.account_id, item))
+                .collect();
+        }
+    }
+
+    // Wallets that now report the same balance are the same upstream wallet; merge them
+    // so cost is counted once. Manually split wallets are locked and left alone.
+    if let Err(err) = merge_duplicate_wallets(state, &rate_map) {
+        warnings.push(format!("wallet merge failed: {err}"));
+    }
+
     let existing = state.db.ops_accounts().map_err(|err| err.to_string())?;
     let existing_map: HashMap<i64, OpsAccount> =
         existing.into_iter().map(|item| (item.account_id, item)).collect();
-
-    let rate_map: HashMap<i64, RateInfo> =
-        rates.into_iter().map(|item| (item.account_id, item)).collect();
 
     // Wallet state: wallet_key -> (site_key, currency, latest balance, latest observed_at).
     let mut wallet_state: HashMap<String, (String, String, Option<f64>, f64)> = HashMap::new();
@@ -233,7 +283,6 @@ pub async fn sample(state: &AppState) -> Result<OpsSampleReport, String> {
 
     let mut wallet_balances: HashMap<String, Vec<(f64, String, f64, i64, String)>> =
         HashMap::new();
-    let mut warnings = Vec::new();
 
     for account in &accounts {
         let rate = rate_map.get(&account.account_id);
@@ -462,6 +511,212 @@ pub async fn sample(state: &AppState) -> Result<OpsSampleReport, String> {
         user_charges,
         warnings,
     })
+}
+
+fn stale_probe_ids(
+    accounts: &[Sub2Account],
+    rate_map: &HashMap<i64, RateInfo>,
+    stale_before: f64,
+) -> Vec<i64> {
+    let mut ids: Vec<i64> = accounts
+        .iter()
+        .filter(|account| account.status == "active")
+        .filter(|account| match rate_map.get(&account.account_id) {
+            None => true,
+            Some(rate) => rate.status != "unsupported" && rate.observed_at < stale_before,
+        })
+        .map(|account| account.account_id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Probe upstream balances on demand instead of waiting for sub2api's own schedule.
+/// Only stale accounts are refreshed, and at most once per configured interval.
+async fn refresh_stale_probes(
+    state: &AppState,
+    base_url: &str,
+    api_key: &str,
+    accounts: &[Sub2Account],
+    rate_map: &HashMap<i64, RateInfo>,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let minutes = force_probe_minutes(state);
+    if minutes == 0 {
+        return false;
+    }
+    let now = db::now();
+    let last = meta_f64(state, "ops_last_force_probe_at", 0.0);
+    if now - last < minutes as f64 * 60.0 {
+        return false;
+    }
+    let stale_after = now - minutes as f64 * 60.0;
+    let ids = stale_probe_ids(accounts, rate_map, stale_after);
+    if ids.is_empty() {
+        return false;
+    }
+
+    let _ = state
+        .db
+        .meta_set("ops_last_force_probe_at", &now.to_string());
+    let url = format!(
+        "{}/api/v1/admin/accounts/upstream-billing-probe/batch",
+        base_url.trim_end_matches('/')
+    );
+    let mut failed = 0i64;
+    for chunk in ids.chunks(20) {
+        let response = state
+            .http
+            .post(&url)
+            .header("x-api-key", api_key)
+            .timeout(Duration::from_secs(60))
+            .json(&json!({ "account_ids": chunk }))
+            .send()
+            .await;
+        match response {
+            Ok(response) => {
+                let status = response.status();
+                if !status.is_success() {
+                    failed += chunk.len() as i64;
+                    if failed <= 5 {
+                        warnings.push(format!("force probe HTTP {}", status.as_u16()));
+                    }
+                }
+            }
+            Err(err) => {
+                failed += chunk.len() as i64;
+                if failed <= 5 {
+                    warnings.push(format!("force probe failed: {err}"));
+                }
+            }
+        }
+    }
+    tracing::info!(
+        "ops force-probed {} stale accounts ({} failed)",
+        ids.len(),
+        failed
+    );
+    true
+}
+
+/// Merge wallets on the same site that currently report the same balance.
+/// A manually split wallet is locked and skipped.
+fn merge_duplicate_wallets(
+    state: &AppState,
+    rate_map: &HashMap<i64, RateInfo>,
+) -> anyhow::Result<()> {
+    let accounts = state.db.ops_accounts()?;
+    let wallets = state.db.ops_wallets()?;
+    let locks: HashSet<String> = state.db.ops_wallet_locks()?.into_iter().collect();
+    let mut counts: HashMap<String, i64> = HashMap::new();
+    let mut created: HashMap<String, f64> = HashMap::new();
+    for wallet in &wallets {
+        created.insert(wallet.wallet_key.clone(), wallet.created_at);
+    }
+    let mut latest: HashMap<String, (String, String, f64, f64)> = HashMap::new();
+    for account in &accounts {
+        *counts.entry(account.wallet_key.clone()).or_insert(0) += 1;
+        let Some(rate) = rate_map.get(&account.account_id) else {
+            continue;
+        };
+        let Some(balance) = rate.balance else {
+            continue;
+        };
+        let site = canonical_host(&account.site_url);
+        let entry = latest.entry(account.wallet_key.clone()).or_insert_with(|| {
+            (site, rate.currency.clone(), balance, rate.observed_at)
+        });
+        if rate.observed_at >= entry.3 {
+            entry.1 = rate.currency.clone();
+            entry.2 = balance;
+            entry.3 = rate.observed_at;
+        }
+    }
+
+    let mut groups: HashMap<(String, String), Vec<(f64, String)>> = HashMap::new();
+    for (key, (site, currency, balance, _)) in &latest {
+        if site.is_empty() {
+            continue;
+        }
+        groups
+            .entry((site.clone(), currency.clone()))
+            .or_default()
+            .push((*balance, key.clone()));
+    }
+
+    let mut merges: Vec<(String, String)> = Vec::new();
+    for (_, mut items) in groups {
+        if items.len() < 2 {
+            continue;
+        }
+        items.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut clusters: Vec<Vec<(f64, String)>> = Vec::new();
+        let mut current: Vec<(f64, String)> = Vec::new();
+        for item in items {
+            if let Some(last) = current.last() {
+                let tolerance =
+                    (last.0.abs().max(item.0.abs()) * 0.0005).max(0.01);
+                if (item.0 - last.0).abs() > tolerance {
+                    clusters.push(std::mem::take(&mut current));
+                }
+            }
+            current.push(item);
+        }
+        if !current.is_empty() {
+            clusters.push(current);
+        }
+        for cluster in clusters {
+            if cluster.len() < 2 {
+                continue;
+            }
+            if cluster
+                .iter()
+                .all(|(balance, _)| balance.abs() < 0.01)
+            {
+                // Several wallets at zero cannot be told apart by balance.
+                continue;
+            }
+            if cluster.iter().any(|(_, key)| locks.contains(key)) {
+                continue;
+            }
+            let primary = cluster
+                .iter()
+                .max_by(|a, b| {
+                    counts
+                        .get(&a.1)
+                        .copied()
+                        .unwrap_or(0)
+                        .cmp(&counts.get(&b.1).copied().unwrap_or(0))
+                        .then_with(|| {
+                            created
+                                .get(&b.1)
+                                .copied()
+                                .unwrap_or(0.0)
+                                .partial_cmp(&created.get(&a.1).copied().unwrap_or(0.0))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                })
+                .map(|(_, key)| key.clone());
+            let Some(primary) = primary else {
+                continue;
+            };
+            for (_, key) in &cluster {
+                if key != &primary {
+                    merges.push((primary.clone(), key.clone()));
+                }
+            }
+        }
+    }
+
+    if merges.is_empty() {
+        return Ok(());
+    }
+    for (target, source) in &merges {
+        state.db.ops_merge_wallets(target, source)?;
+    }
+    tracing::info!("ops merged {} duplicate wallets", merges.len());
+    Ok(())
 }
 
 fn canonical_host(url: &str) -> String {
@@ -1429,6 +1684,117 @@ mod tests {
         assert!((full.totals.user_charge - 140.0).abs() < 1e-9);
         assert!((full.totals.upstream_cost - 50.0).abs() < 1e-9);
         assert!((full.totals.unknown_user_charge - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stale_probe_ids_skip_fresh_unsupported_and_inactive() {
+        let account = |id: i64, status: &str| Sub2Account {
+            account_id: id,
+            name: String::new(),
+            platform: "openai".to_string(),
+            status: status.to_string(),
+            site_url: "https://a".to_string(),
+            multiplier: 0.0,
+        };
+        let accounts = vec![
+            account(1, "active"),
+            account(2, "active"),
+            account(3, "active"),
+            account(4, "inactive"),
+        ];
+        let rate = |id: i64, status: &str, observed: f64| RateInfo {
+            account_id: id,
+            multiplier: 0.0,
+            balance: Some(1.0),
+            currency: "USD".to_string(),
+            status: status.to_string(),
+            observed_at: observed,
+            received_at: None,
+        };
+        let mut rates = HashMap::new();
+        rates.insert(1, rate(1, "ok", 100.0));
+        rates.insert(2, rate(2, "unsupported", 50.0));
+        rates.insert(3, rate(3, "ok", 500.0));
+        let ids = stale_probe_ids(&accounts, &rates, 200.0);
+        assert_eq!(ids, vec![1]);
+    }
+
+    #[test]
+    fn duplicate_balance_wallets_merge_unless_locked() {
+        let (_dir, state) = state();
+        let conn = state.db.open().unwrap();
+        conn.execute_batch(
+            "INSERT INTO ops_wallets (wallet_key, site_url, label, created_at, last_seen_at)
+             VALUES ('w3', 'a', 'w3', 2, 2), ('w4', 'a', 'w4', 3, 3);
+             INSERT INTO ops_accounts
+               (account_id, name, platform, site_url, status, wallet_key, multiplier,
+                balance, currency, balance_status, last_probe_at, updated_at)
+             VALUES
+               (5, 'a5', 'openai', 'https://a', 'active', 'w3', 0.8, 100, 'CNY', 'ok', 1, 1),
+               (6, 'a6', 'openai', 'https://a', 'active', 'w4', 0.8, 100, 'CNY', 'ok', 1, 1);",
+        )
+        .unwrap();
+        drop(conn);
+        let rate = |id: i64| RateInfo {
+            account_id: id,
+            multiplier: 0.8,
+            balance: Some(100.0),
+            currency: "CNY".to_string(),
+            status: "ok".to_string(),
+            observed_at: 1_000.0,
+            received_at: None,
+        };
+        let mut rates = HashMap::new();
+        rates.insert(1, rate(1));
+        rates.insert(5, rate(5));
+        rates.insert(6, rate(6));
+        merge_duplicate_wallets(&state, &rates).unwrap();
+        let wallet_of = |id: i64| {
+            state
+                .db
+                .ops_accounts()
+                .unwrap()
+                .into_iter()
+                .find(|item| item.account_id == id)
+                .unwrap()
+                .wallet_key
+        };
+        // w1 has more accounts than w3, so both 5 and 6 join w1.
+        assert_eq!(wallet_of(5), "w1");
+        assert_eq!(wallet_of(6), "w1");
+
+        // A locked wallet is left alone even when its balance matches.
+        let conn = state.db.open().unwrap();
+        conn.execute_batch(
+            "INSERT INTO ops_wallets (wallet_key, site_url, label, created_at, last_seen_at)
+             VALUES ('w5', 'a', 'w5', 4, 4);
+             INSERT INTO ops_accounts
+               (account_id, name, platform, site_url, status, wallet_key, multiplier,
+                balance, currency, balance_status, last_probe_at, updated_at)
+             VALUES
+               (7, 'a7', 'openai', 'https://a', 'active', 'w5', 0.8, 100, 'CNY', 'ok', 1, 1);",
+        )
+        .unwrap();
+        drop(conn);
+        state.db.ops_lock_wallet("w5").unwrap();
+        let mut rates = HashMap::new();
+        rates.insert(1, rate(1));
+        rates.insert(7, rate(7));
+        merge_duplicate_wallets(&state, &rates).unwrap();
+        assert_eq!(wallet_of(7), "w5");
+    }
+
+    #[test]
+    fn meta_f64_reads_float_timestamps() {
+        let (_dir, state) = state();
+        state
+            .db
+            .meta_set("ops_last_force_probe_at", "1796991035.646262")
+            .unwrap();
+        let value = meta_f64(&state, "ops_last_force_probe_at", 0.0);
+        assert!((value - 1796991035.646262).abs() < 1e-6);
+        // The integer parser must not silently return the fallback for a float string.
+        assert_eq!(meta_i64(&state, "ops_last_force_probe_at", -1), -1);
     }
 
     #[test]

@@ -497,6 +497,11 @@ impl Db {
         if version < 12 {
             conn.execute_batch(include_str!("../migrations/012_ops_profit.sql"))?;
             conn.execute_batch("PRAGMA user_version = 12;")?;
+            version = 12;
+        }
+        if version < 13 {
+            conn.execute_batch(include_str!("../migrations/013_ops_wallet_locks.sql"))?;
+            conn.execute_batch("PRAGMA user_version = 13;")?;
         }
         drop(conn);
         // 上次进程中断时 status=sending 的 job 结果未知，按 §17.4 退回队列（Q5）。
@@ -1712,6 +1717,31 @@ impl Db {
             "INSERT INTO ops_multiplier_events (account_id, observed_at, old_value, new_value)
              VALUES (?1, ?2, ?3, ?4)",
             params![account_id, now(), old_value, new_value],
+        )?;
+        Ok(())
+    }
+
+    pub fn ops_wallet_locks(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.open()?;
+        let mut stmt = conn.prepare("SELECT wallet_key FROM ops_wallet_locks")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn ops_lock_wallet(&self, wallet_key: &str) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO ops_wallet_locks (wallet_key, created_at) VALUES (?1, ?2)",
+            params![wallet_key, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn ops_unlock_wallet(&self, wallet_key: &str) -> anyhow::Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "DELETE FROM ops_wallet_locks WHERE wallet_key = ?1",
+            [wallet_key],
         )?;
         Ok(())
     }

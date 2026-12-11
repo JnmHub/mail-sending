@@ -155,6 +155,7 @@ export function OpsPage() {
 
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [interval, setInterval] = useState("5")
+  const [forceInterval, setForceInterval] = useState("15")
   const [savingSettings, setSavingSettings] = useState(false)
   const [baseUrl, setBaseUrl] = useState("")
   const [apiKey, setApiKey] = useState("")
@@ -178,6 +179,7 @@ export function OpsPage() {
       setSettings(next)
       setConnection(nextConnection)
       setInterval(String(next.sample_interval_minutes))
+      setForceInterval(String(next.force_probe_minutes ?? 15))
       setBaseUrl((current) => current || nextConnection.base_url)
     } catch {
       // 保留当前值
@@ -255,10 +257,18 @@ export function OpsPage() {
       toast.error("采样间隔必须是 1–1440 分钟")
       return
     }
+    const force = Number.parseInt(forceInterval, 10)
+    if (!Number.isFinite(force) || force < 0 || force > 1440) {
+      toast.error("主动刷新间隔必须是 0–1440 分钟")
+      return
+    }
     setSavingSettings(true)
     try {
-      await api.saveOpsSettings(value)
-      toast.success("采样间隔已保存")
+      await api.saveOpsSettings({
+        sample_interval_minutes: value,
+        force_probe_minutes: force,
+      })
+      toast.success("运维设置已保存")
       await loadSettings()
     } catch (err) {
       toast.error("保存失败", {
@@ -395,6 +405,10 @@ export function OpsPage() {
   }
   const comparison = compareProfit(totals, report?.previous ?? null)
   const profitTone = totals.profit >= 0 ? "good" : "bad"
+  const unsupportedCount =
+    report?.rows.filter(
+      (row) => row.balance === null && row.balance_status === "unsupported",
+    ).length ?? 0
 
   return (
     <>
@@ -456,7 +470,10 @@ export function OpsPage() {
             </AlertTitle>
             <AlertDescription>
               这些账号当天扣费 {formatMoney(totals.unknown_user_charge)} 暂未计入利润。
-              余额成本要等同一钱包至少两次探针数据（通常 5–60 分钟）；等不及可以在表格里手动补录成本。
+              余额成本要等同一钱包至少两次探针（通常 5–15 分钟），等不及可以手动补录。
+              {unsupportedCount > 0
+                ? ` 其中 ${unsupportedCount} 个账号的上游接口不支持余额探测（余额列显示「不支持」），只能手动补录。`
+                : ""}
             </AlertDescription>
           </Alert>
         ) : null}
@@ -622,7 +639,7 @@ export function OpsPage() {
           </CardHeader>
           <CardContent className="flex min-h-0 flex-1 flex-col gap-2">
             <div className="min-h-0 flex-1 overflow-auto rounded-md border">
-              <Table containerClassName="overflow-visible" className="min-w-[1080px]">
+              <Table containerClassName="overflow-visible" className="min-w-[1180px]">
                 <TableHeader className="[&_th]:sticky [&_th]:top-0 [&_th]:z-10 [&_th]:bg-card">
                   <TableRow>
                     <TableHead>日期</TableHead>
@@ -630,6 +647,7 @@ export function OpsPage() {
                     <TableHead>平台</TableHead>
                     <TableHead>钱包</TableHead>
                     <TableHead className="text-right">倍率</TableHead>
+                    <TableHead className="text-right">余额</TableHead>
                     <TableHead className="text-right">用户扣费</TableHead>
                     <TableHead className="text-right">上游成本</TableHead>
                     <TableHead className="text-right">利润</TableHead>
@@ -660,6 +678,13 @@ export function OpsPage() {
                       </TableCell>
                       <TableCell className="text-right tabular-nums">
                         {row.multiplier || "—"}
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums text-xs">
+                        {row.balance !== null
+                          ? `${row.currency || ""} ${row.balance.toFixed(2)}`
+                          : row.balance_status === "unsupported"
+                            ? "不支持"
+                            : "待采样"}
                       </TableCell>
                       <TableCell className="text-right tabular-nums">
                         {formatMoney(row.user_charge)}
@@ -710,7 +735,7 @@ export function OpsPage() {
                   ))}
                   {loading && (!report || report.rows.length === 0) ? (
                     <TableRow>
-                      <TableCell colSpan={11} className="py-10 text-center">
+                      <TableCell colSpan={12} className="py-10 text-center">
                         <LoaderCircle className="mx-auto size-5 animate-spin text-muted-foreground" />
                       </TableCell>
                     </TableRow>
@@ -718,7 +743,7 @@ export function OpsPage() {
                   {!loading && (!report || report.rows.length === 0) ? (
                     <TableRow>
                       <TableCell
-                        colSpan={11}
+                        colSpan={12}
                         className="py-10 text-center text-sm text-muted-foreground"
                       >
                         还没有数据。先点「立即采样」；成本要等第二次采样后才能计算。
@@ -751,6 +776,21 @@ export function OpsPage() {
                 value={interval}
                 onChange={(event) => setInterval(event.target.value)}
               />
+            </div>
+            <div className="grid gap-2">
+              <Label htmlFor="ops-force">主动刷新余额间隔（分钟）</Label>
+              <Input
+                id="ops-force"
+                type="number"
+                min={0}
+                max={1440}
+                value={forceInterval}
+                onChange={(event) => setForceInterval(event.target.value)}
+              />
+              <p className="text-xs text-muted-foreground">
+                sub2api 的余额探针可能几小时才更新一次。这里会主动触发过期账号的探针，
+                让成本更快出来；填 0 则只读缓存。
+              </p>
             </div>
             <div className="grid gap-2">
               <Label htmlFor="ops-base">sub2api Base URL</Label>

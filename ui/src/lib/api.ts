@@ -427,6 +427,7 @@ export interface OpsReport {
 
 export interface OpsSettings {
   sample_interval_minutes: number
+  force_probe_minutes: number
   last_sample_at: number
   last_attempt_at: number
   last_error: string
@@ -676,10 +677,17 @@ export const api = {
       body: JSON.stringify({ filename, data, inline }),
     }),
   opsSettings: () => request<OpsSettings>("/ops/settings"),
-  saveOpsSettings: (sample_interval_minutes: number) =>
-    request<{ ok: boolean; sample_interval_minutes: number }>("/ops/settings", {
+  saveOpsSettings: (input: {
+    sample_interval_minutes?: number
+    force_probe_minutes?: number
+  }) =>
+    request<{
+      ok: boolean
+      sample_interval_minutes: number
+      force_probe_minutes: number
+    }>("/ops/settings", {
       method: "PUT",
-      body: JSON.stringify({ sample_interval_minutes }),
+      body: JSON.stringify(input),
     }),
   sampleOps: () =>
     request<OpsSampleReport>("/ops/sample", { method: "POST" }),
